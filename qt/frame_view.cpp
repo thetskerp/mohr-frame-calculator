@@ -7,6 +7,7 @@
 #include <QGraphicsPathItem>
 #include <QGraphicsTextItem>
 #include <QWheelEvent>
+#include <QShowEvent>
 #include <QElapsedTimer>
 #include <QFontMetricsF>
 #include <QPainter>
@@ -91,8 +92,22 @@ void FrameView::setTemperatures(const QVector<mohr::RodDto> &rods) {
 void FrameView::setDiagramHeight(double height) { diagramHeight_ = height; if (!batching_) redraw(); }
 void FrameView::setShowValues(bool visible) { showValues_ = visible; if (!batching_) redraw(); }
 void FrameView::setShowDimensions(bool visible) { showDimensions_ = visible; if (!batching_) redraw(); }
+void FrameView::setDiagramOnly(bool enabled) { diagramOnly_ = enabled; if (!batching_) redraw(); }
+void FrameView::setLocalAxisDirections(const QVector<bool> &fromEnd) {
+  localAxisFromEnd_ = fromEnd;
+  if (!batching_) redraw();
+}
+void FrameView::setShowLocalAxes(bool enabled) {
+  showLocalAxes_ = enabled;
+  if (!batching_) redraw();
+}
+void FrameView::setUseLocalAxesForDiagram(bool enabled) {
+  useLocalAxesForDiagram_ = enabled;
+  if (!batching_) redraw();
+}
 void FrameView::setZoom(double value) {
   if (!std::isfinite(value) || value < 0.05 || value > 40.0) return;
+  fitPending_ = false;
   resetTransform(); scale(value, value);
 }
 void FrameView::setColors(const ViewColors &colors) {
@@ -118,6 +133,13 @@ void FrameView::wheelEvent(QWheelEvent *event) {
 void FrameView::mouseDoubleClickEvent(QMouseEvent *event) {
   resetView();
   event->accept();
+}
+void FrameView::showEvent(QShowEvent *event) {
+  QGraphicsView::showEvent(event);
+  if (fitPending_ && !scene_.items().isEmpty()) {
+    fitInView(scene_.sceneRect(), Qt::KeepAspectRatio);
+    fitPending_ = false;
+  }
 }
 QPointF FrameView::screenPoint(int node) const {
   return node >= 0 && node < nodes_.size() ? QPointF(nodes_[node].x() * 110, -nodes_[node].y() * 110)
@@ -211,7 +233,8 @@ void FrameView::redraw() {
     item->setFlag(QGraphicsItem::ItemIsSelectable);
     item->setData(0, true); item->setData(1, i);
     item->setZValue(3);
-    addLabel((start + end) / 2, rodNames_.value(i), colors_.secondary, QPointF(5, -27));
+    if (!diagramOnly_ && !showLocalAxes_)
+      addLabel((start + end) / 2, rodNames_.value(i), colors_.secondary, QPointF(5, -27));
     if (showDimensions_) {
       const QPointF unit = normalized(end-start);
       QPointF normal(-unit.y(), unit.x());
@@ -240,7 +263,7 @@ void FrameView::redraw() {
           scene_.addEllipse(entry.second.x()-8, entry.second.y()-8, 16, 16,
             QPen(colors_.frame, 2), QBrush(colors_.canvas))->setZValue(8);
       }
-      if (std::abs(r.qx) > 1e-10 || std::abs(r.qy) > 1e-10) {
+      if (!diagramOnly_ && (std::abs(r.qx) > 1e-10 || std::abs(r.qy) > 1e-10)) {
         const QPointF load(r.qx, -r.qy), direction = normalized(load);
         QPen spine(loadColor, 2.5);
         spine.setCosmetic(true);
@@ -261,6 +284,20 @@ void FrameView::redraw() {
       }
     }
   }
+  if (showLocalAxes_) for (int i = 0; i < rods_.size(); ++i) {
+    const auto [a, b] = rods_[i];
+    if (a < 0 || b < 0 || a >= nodes_.size() || b >= nodes_.size()) continue;
+    const bool reverse = i < localAxisFromEnd_.size() && localAxisFromEnd_[i];
+    const QPointF start = screenPoint(reverse ? b : a);
+    const QPointF end = screenPoint(reverse ? a : b);
+    const QPointF x = normalized(end - start);
+    const QPointF y(x.y(), -x.x()); // физическая +Y: поворот +X против часовой стрелки
+    const QPointF origin = start + (end - start) * 0.38;
+    addArrow(origin, origin + x * 42, colors_.reactions, QString());
+    addArrow(origin, origin + y * 34, colors_.supports, QString());
+    addLabel(origin + x * 42, "x", colors_.reactions, QPointF(2, -18));
+    addLabel(origin + y * 34, "y", colors_.supports, QPointF(3, -18));
+  }
   for (int i = 0; i < nodes_.size(); ++i) {
     const QPointF p = screenPoint(i);
     auto *dot = scene_.addEllipse(p.x() - 5, p.y() - 5, 10, 10,
@@ -268,10 +305,10 @@ void FrameView::redraw() {
     dot->setFlag(QGraphicsItem::ItemIsSelectable);
     dot->setData(0, false); dot->setData(1, i);
     dot->setZValue(10);
-    addLabel(p, nodeNames_.value(i), colors_.frame);
+    if (!diagramOnly_) addLabel(p, nodeNames_.value(i), colors_.frame);
   }
-  // Ординаты выходят по нормали к экранному направлению стержня,
-  // как и в сохранённом рендерере egui. Знаки берутся только из Rust.
+  // Ординаты откладываются по экранной нормали к местной X.
+  // Значения и знаки приходят из расчётного ядра Rust.
   if (!diagram_.isEmpty()) {
     double peak = 0;
     for (const auto &p : diagram_) peak = std::max(peak, std::abs(p.value));
@@ -283,7 +320,10 @@ void FrameView::redraw() {
       const auto [a, b] = rods_[rod];
       if (a < 0 || b < 0 || a >= nodes_.size() || b >= nodes_.size()) { ++cursor; continue; }
       const QPointF start = screenPoint(a), end = screenPoint(b);
-      const QPointF u = normalized(end - start), normal(-u.y(), u.x());
+      const QPointF u = normalized(end - start);
+      const QPointF normal = useLocalAxesForDiagram_ &&
+        rod < localAxisFromEnd_.size() && localAxisFromEnd_[rod]
+        ? QPointF(u.y(), -u.x()) : QPointF(-u.y(), u.x());
       QPainterPath path;
       bool begun = false;
       QPointF first, last;
@@ -316,7 +356,7 @@ void FrameView::redraw() {
     const int index = static_cast<int>(node.index);
     if (index < 0 || index >= nodes_.size()) continue;
     const QPointF p = screenPoint(index);
-    if (node.support != 0) {
+    if (!diagramOnly_ && node.support != 0) {
       const QColor blue = colors_.supports;
       if (node.support == 1) {
         scene_.addLine(QLineF(p + QPointF(-4,-19), p + QPointF(-4,19)), QPen(blue,3));
@@ -333,16 +373,16 @@ void FrameView::redraw() {
           scene_.addLine(QLineF(p + QPointF(-17, 34), p + QPointF(17, 34)), QPen(blue,2));
       }
     }
-    if (std::abs(node.fx) > 1e-10)
+    if (!diagramOnly_ && std::abs(node.fx) > 1e-10)
       addArrow(p - QPointF(node.fx > 0 ? 55 : -55, 0), p,
                loadColor, QString("Fx=%1").arg(node.fx));
-    if (std::abs(node.fy) > 1e-10)
+    if (!diagramOnly_ && std::abs(node.fy) > 1e-10)
       addArrow(p + QPointF(0, node.fy > 0 ? 55 : -55), p,
                loadColor, QString("Fy=%1").arg(node.fy));
-    if (std::abs(node.mz) > 1e-10)
+    if (!diagramOnly_ && std::abs(node.mz) > 1e-10)
       addMoment(p, node.mz, loadColor, "Mz");
   }
-  for (const auto &load : pointLoads_) {
+  if (!diagramOnly_) for (const auto &load : pointLoads_) {
     const int rod = static_cast<int>(load.rod);
     if (rod < 0 || rod >= rods_.size()) continue;
     const auto [a,b] = rods_[rod];
@@ -354,7 +394,7 @@ void FrameView::redraw() {
     if (std::abs(load.mz) > 1e-10)
       addMoment(p, load.mz, loadColor, "Mz");
   }
-  for (const auto &motion : motions_) {
+  if (!diagramOnly_) for (const auto &motion : motions_) {
     if (static_cast<int>(motion.node) >= nodes_.size()) continue;
     const QPointF p = screenPoint(motion.node);
     QPointF axis;
@@ -371,7 +411,7 @@ void FrameView::redraw() {
       addArrow(p, p+axis*(motion.displacement >= 0 ? 34 : -34),
         colors_.motions, QString("c=%1").arg(motion.displacement));
   }
-  for (const auto &r : temperatures_) {
+  if (!diagramOnly_) for (const auto &r : temperatures_) {
     if (!r.has_temperature || static_cast<int>(r.index) >= rods_.size()) continue;
     const auto [a,b] = rods_[r.index];
     const QPointF start = screenPoint(a), end = screenPoint(b);
@@ -385,7 +425,7 @@ void FrameView::redraw() {
       .arg(std::abs(r.t_upper-r.t_lower)).arg((r.t_upper+r.t_lower)/2),
       colors_.temperatures, QPointF(18,20));
   }
-  for (const auto &r : reactions_) {
+  if (!diagramOnly_) for (const auto &r : reactions_) {
     if (static_cast<int>(r.node_index) >= nodes_.size()) continue;
     const QPointF p = screenPoint(static_cast<int>(r.node_index));
     const auto arrow = [this, p](double signedValue, QPointF axis, const QString &name) {
@@ -410,7 +450,7 @@ void FrameView::redraw() {
   if (bounds.width() < 100) bounds.adjust(-50, 0, 50, 0);
   if (bounds.height() < 100) bounds.adjust(0, -50, 0, 50);
   scene_.setSceneRect(bounds);
-  if (fitPending_) {
+  if (fitPending_ && isVisible()) {
     fitInView(bounds, Qt::KeepAspectRatio);
     fitPending_ = false;
   }

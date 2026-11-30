@@ -30,6 +30,7 @@
 #include <QStandardPaths>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QTabWidget>
@@ -186,24 +187,32 @@ void MainWindow::setupUi() {
   connect(values, &QAction::toggled, this, [this](bool v) {
     showValues_ = v; for (auto *view : views_) view->setShowValues(v);
   });
+  viewMenu->addSeparator();
 
   tabs_ = new QTabWidget;
   setCentralWidget(tabs_);
+  for (int i = 0; i < 8; ++i) views_[i] = new FrameView;
+  for (int i : {0, 1, 6}) views_[i]->setShowDimensions(true);
+  views_[4]->setDiagramOnly(true);
+  views_[5]->setDiagramOnly(true);
+  views_[4]->setUseLocalAxesForDiagram(true);
+  for (int i : {1, 2, 5}) views_[i]->setUseLocalAxesForDiagram(true);
+  views_[7]->setShowLocalAxes(true);
   const QStringList tabNames = {tr("Схема и эпюры"), tr("Силовое перемещение"),
     tr("Температурное перемещение"), tr("Кинематическое перемещение"), tr("Расчёт рамы МКЭ")};
   for (int i = 0; i < 5; ++i) {
-    views_[i] = new FrameView;
-    views_[i]->setShowDimensions(i == 0 || i == 1 || i == 4);
     auto *page = new QWidget;
     auto *layout = new QVBoxLayout(page);
     layout->setContentsMargins(4, 4, 4, 4);
     layout->setSpacing(4);
+    QWidget *manualControls = nullptr;
     if (i < 3 || i == 4) {
-      auto *controls = new QHBoxLayout;
+      auto *controlsWidget = new QWidget;
+      auto *controls = new QHBoxLayout(controlsWidget);
       controls->setContentsMargins(4, 0, 4, 0);
       if (i < 3) {
         auto *label = new QLabel(tr("Эпюра на холсте:"));
-        auto *diagram = choice({tr("Расчётная схема без эпюры"),
+        QStringList fields = {
           tr("Грузовая · изгибающий момент M"),
           tr("Грузовая · продольная сила N"), tr("Грузовая · поперечная сила Q"),
           tr("Единичная · момент mₓ (перемещение X)"),
@@ -211,14 +220,18 @@ void MainWindow::setupUi() {
           tr("Единичная · момент mφ (поворот)"),
           tr("Единичная · продольная сила nₓ (перемещение X)"),
           tr("Единичная · продольная сила nᵧ (перемещение Y)"),
-          tr("Единичная · продольная сила nφ (поворот)"),}, manualFields_[i] + 1);
+          tr("Единичная · продольная сила nφ (поворот)")};
+        if (i != 0) fields.prepend(tr("Расчётная схема без эпюры"));
+        auto *diagram = choice(fields, manualFields_[i] + (i != 0));
         controls->addWidget(label);
         controls->addWidget(diagram, 1);
         connect(diagram, &QComboBox::currentIndexChanged, this, [this, i](int index) {
-          diagramHeights_[i*100 + manualFields_[i]] = views_[i]->diagramHeight();
-          manualFields_[i] = index - 1;
+          const int view = i == 0 ? 5 : i;
+          const int key = i == 0 ? 500 : i * 100;
+          diagramHeights_[key + manualFields_[i]] = views_[view]->diagramHeight();
+          manualFields_[i] = index - (i != 0);
           refreshScene();
-          views_[i]->setDiagramHeight(diagramHeights_.value(i*100 + manualFields_[i], 1.0));
+          views_[view]->setDiagramHeight(diagramHeights_.value(key + manualFields_[i], 1.0));
         });
       } else {
         controls->addWidget(new QLabel(tr("Расчётная система:")));
@@ -246,11 +259,69 @@ void MainWindow::setupUi() {
           views_[4]->setDiagramHeight(diagramHeights_.value(400 + femCase_*10 + femField_, 1.0));
         });
       }
-      layout->addLayout(controls);
+      if (i == 0) manualControls = controlsWidget;
+      else layout->addWidget(controlsWidget);
     }
-    layout->addWidget(views_[i], 1);
+    if (i == 0) {
+      manualSceneTabs_ = new QTabWidget;
+      auto *diagramPage = new QWidget;
+      auto *diagramLayout = new QVBoxLayout(diagramPage);
+      diagramLayout->setContentsMargins(0, 4, 0, 0);
+      diagramLayout->addWidget(manualControls);
+      diagramLayout->addWidget(views_[5], 1);
+      manualSceneTabs_->addTab(views_[0], tr("Расчётная схема"));
+      auto *axesPage = new QWidget;
+      auto *axesLayout = new QVBoxLayout(axesPage);
+      axesLayout->setContentsMargins(0, 4, 0, 0);
+      auto *axesControls = new QHBoxLayout;
+      axesControls->addWidget(new QLabel(tr("Стержень:")));
+      axisRodChoice_ = new QComboBox;
+      axesControls->addWidget(axisRodChoice_, 1);
+      auto *invertAxes = new QPushButton(tr("Развернуть X/Y"));
+      auto *resetAxes = new QPushButton(tr("Автоматически"));
+      axesControls->addWidget(invertAxes);
+      axesControls->addWidget(resetAxes);
+      axesLayout->addLayout(axesControls);
+      axisDescription_ = new QLabel(tr("Выберите стержень на схеме или в списке."));
+      axesLayout->addWidget(axisDescription_);
+      axesLayout->addWidget(views_[7], 1);
+      manualSceneTabs_->addTab(axesPage, tr("Местные оси"));
+      manualSceneTabs_->addTab(diagramPage, tr("Эпюры"));
+      connect(axisRodChoice_, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (index >= 0) selectObject(true, index);
+      });
+      connect(invertAxes, &QPushButton::clicked, this, [this] {
+        const int index = axisRodChoice_->currentIndex();
+        const auto rods = mohr::document_rods(*document_);
+        if (index < 0 || index >= static_cast<int>(rods.size())) return;
+        try {
+          mohr::document_set_local_axis_inverted(*document_, index, !rods[index].local_axis_inverted);
+          femSolved_ = false;
+          refresh();
+        } catch (const std::exception &e) { showError(e.what()); }
+      });
+      connect(resetAxes, &QPushButton::clicked, this, [this] {
+        const int index = axisRodChoice_->currentIndex();
+        if (index < 0) return;
+        try {
+          mohr::document_set_local_axis_inverted(*document_, index, false);
+          femSolved_ = false;
+          refresh();
+        } catch (const std::exception &e) { showError(e.what()); }
+      });
+      layout->addWidget(manualSceneTabs_, 1);
+    } else if (i == 4) {
+      femSceneTabs_ = new QTabWidget;
+      femSceneTabs_->addTab(views_[6], tr("Расчётная схема"));
+      femSceneTabs_->addTab(views_[4], tr("Эпюры M / N / Q"));
+      layout->addWidget(femSceneTabs_, 1);
+    } else {
+      layout->addWidget(views_[i], 1);
+    }
     tabs_->addTab(page, tabNames[i]);
-    connect(views_[i], &FrameView::objectSelected, this, [this](bool rod, int index) {
+  }
+  for (auto *view : views_) {
+    connect(view, &FrameView::objectSelected, this, [this](bool rod, int index) {
       selectObject(rod, index);
     });
   }
@@ -283,6 +354,8 @@ void MainWindow::setupUi() {
   resultText_->setLineWrapMode(QTextEdit::NoWrap);
   resultsDock_->setWidget(resultText_);
   addDockWidget(Qt::BottomDockWidgetArea, resultsDock_);
+  for (auto *dock : {projectDock_, propertiesDock_, resultsDock_})
+    viewMenu->addAction(dock->toggleViewAction());
   resizeDocks({projectDock_, propertiesDock_}, {230, 300}, Qt::Horizontal);
   resizeDocks({resultsDock_}, {200}, Qt::Vertical);
   statusBar()->showMessage(tr("Готово"));
@@ -310,6 +383,17 @@ QStringList MainWindow::edgeNames() const {
   return out;
 }
 void MainWindow::refresh() {
+  const auto rods = mohr::document_rods(*document_);
+  {
+    const QSignalBlocker blocked(axisRodChoice_);
+    const int current = axisRodChoice_->currentIndex();
+    axisRodChoice_->clear();
+    for (const auto &rod : rods) axisRodChoice_->addItem(qs(rod.id));
+    const int next = axisRodChoice_->count() == 0 ? -1 :
+      selectedRod_ && selectedIndex_ >= 0 ? selectedIndex_ :
+      std::clamp(current, 0, axisRodChoice_->count() - 1);
+    axisRodChoice_->setCurrentIndex(next);
+  }
   tree_->clear();
   auto *pointsRoot = new QTreeWidgetItem(tree_, {tr("Точки")});
   for (const auto &node : mohr::document_nodes(*document_)) {
@@ -318,13 +402,28 @@ void MainWindow::refresh() {
     item->setData(0, Qt::UserRole+1, static_cast<int>(node.index));
   }
   auto *rodsRoot = new QTreeWidgetItem(tree_, {tr("Стержни")});
-  for (const auto &rod : mohr::document_rods(*document_)) {
+  for (const auto &rod : rods) {
     auto *item = new QTreeWidgetItem(rodsRoot, {qs(rod.id)});
     item->setData(0, Qt::UserRole, true);
     item->setData(0, Qt::UserRole+1, static_cast<int>(rod.index));
   }
   tree_->expandAll();
+  refreshAxisDescription();
   refreshScene(); refreshInspector(); refreshResults(); updateTitle();
+}
+void MainWindow::refreshAxisDescription() {
+  const auto rods = mohr::document_rods(*document_);
+  if (axisRodChoice_->currentIndex() >= 0 && axisRodChoice_->currentIndex() < static_cast<int>(rods.size())) {
+    const auto &rod = rods[axisRodChoice_->currentIndex()];
+    const auto names = pointNames();
+    const auto from = rod.local_axis_from_end ? rod.end : rod.start;
+    const auto to = rod.local_axis_from_end ? rod.start : rod.end;
+    axisDescription_->setText(tr("Местная X: %1 → %2; местная Y — поворот X против часовой стрелки. %3")
+      .arg(names.value(from), names.value(to),
+           rod.local_axis_inverted ? tr("Направление инвертировано вручную.") : tr("Автоматическое направление.")));
+  } else {
+    axisDescription_->setText(tr("Добавьте стержень, чтобы задать местные оси."));
+  }
 }
 void MainWindow::refreshScene() {
   QElapsedTimer timer;
@@ -345,27 +444,54 @@ void MainWindow::refreshScene() {
   QVector<mohr::RodDto> loadedRods;
   for (const auto &n : mohr::document_nodes(*document_)) loadedNodes.append(n);
   for (const auto &r : mohr::document_rods(*document_)) loadedRods.append(r);
+  QVector<bool> localAxes;
+  for (const auto &r : loadedRods) localAxes.append(r.local_axis_from_end);
   QVector<mohr::PointLoadDto> pointLoads;
   for (const auto &load : mohr::document_point_loads(*document_)) pointLoads.append(load);
   QVector<mohr::MotionDto> motions;
   for (const auto &motion : mohr::document_motions(*document_)) motions.append(motion);
   QVector<mohr::ReactionDto> reactions;
   if (femSolved_) for (const auto &r : mohr::document_reactions(*document_, femCase_)) reactions.append(r);
+  QVector<mohr::ReactionDto> actualReactions;
+  if (femSolved_)
+    for (const auto &r : mohr::document_reactions(*document_, 0)) actualReactions.append(r);
+  auto caseNodes = loadedNodes;
+  auto caseRods = loadedRods;
+  if (femCase_ != 0) {
+    for (auto &node : caseNodes) node.fx = node.fy = node.mz = 0.0;
+    for (auto &rod : caseRods) rod.qx = rod.qy = 0.0;
+    const int target = static_cast<int>(mohr::document_target_node(*document_));
+    if (target >= 0 && target < caseNodes.size()) {
+      if (femCase_ == 1) caseNodes[target].fx = 1.0;
+      if (femCase_ == 2) caseNodes[target].fy = 1.0;
+      if (femCase_ == 3) caseNodes[target].mz = 1.0;
+    }
+  }
   lastPrepareMs_ = timer.nsecsElapsed() / 1.0e6;
   timer.restart();
   for (auto *view : views_) view->beginUpdate();
-  for (auto *view : views_) view->setModel(pts, names, rods, rodNames);
-  for (int i = 0; i < 5; ++i) {
-    views_[i]->setDiagram(i == 4 ? femCurve : i == 3 ? QVector<mohr::CurvePointDto>() : manualCurves[i],
-      i == 4 ? "МКЭ" : "Эпюра", colors_.diagrams, displayDecimals_);
+  for (auto *view : views_) {
+    view->setModel(pts, names, rods, rodNames);
+    view->setLocalAxisDirections(localAxes);
+  }
+  const QVector<mohr::CurvePointDto> noCurve;
+  for (int i = 0; i < 8; ++i) {
+    const auto &curve = i == 4 ? femCurve : i == 5 ? manualCurves[0]
+      : i == 1 || i == 2 ? manualCurves[i] : noCurve;
+    views_[i]->setDiagram(curve, i == 4 ? "МКЭ" : "Эпюра",
+                          colors_.diagrams, displayDecimals_);
     views_[i]->setShowValues(showValues_);
   }
   views_[0]->setLoads(loadedNodes, loadedRods);
+  views_[0]->setPointLoads(pointLoads);
+  views_[0]->setReactions(actualReactions, reactionActual_, displayDecimals_);
+  views_[5]->setLoads(loadedNodes, loadedRods);
   views_[4]->setLoads(loadedNodes, loadedRods);
+  views_[6]->setLoads(caseNodes, caseRods);
   views_[2]->setTemperatures(loadedRods);
-  views_[4]->setPointLoads(pointLoads);
   views_[3]->setMotions(motions);
-  views_[4]->setReactions(reactions, reactionActual_, displayDecimals_);
+  views_[6]->setPointLoads(femCase_ == 0 ? pointLoads : QVector<mohr::PointLoadDto>());
+  views_[6]->setReactions(reactions, reactionActual_, displayDecimals_);
   for (auto *view : views_) view->endUpdate();
   lastSceneMs_ = timer.nsecsElapsed() / 1.0e6;
 }
@@ -398,6 +524,11 @@ void MainWindow::refreshResults() {
 }
 void MainWindow::selectObject(bool rod, int index) {
   selectedRod_ = rod; selectedIndex_ = index;
+  if (rod && axisRodChoice_ && index >= 0) {
+    const QSignalBlocker blocked(axisRodChoice_);
+    axisRodChoice_->setCurrentIndex(index);
+  }
+  refreshAxisDescription();
   refreshInspector();
 }
 void MainWindow::refreshInspector() {
@@ -626,7 +757,7 @@ void MainWindow::exportWord(bool fem) {
 void MainWindow::updateTitle() {
   const QString path = qs(mohr::document_path(*document_));
   setWindowTitle((path.isEmpty() ? tr("Новая схема") : QFileInfo(path).fileName()) +
-                 " — Mohr Frame 0.9.1");
+                 " — Mohr Frame 0.9.2");
 }
 void MainWindow::restoreUiSettings() {
   QSettings s;
@@ -656,9 +787,14 @@ void MainWindow::restoreUiSettings() {
   const QVariantMap heights = s.value("canvas/heights").toMap();
   for (auto it = heights.begin(); it != heights.end(); ++it)
     diagramHeights_.insert(it.key().toInt(), it.value().toDouble());
-  for (int i = 0; i < 5; ++i) {
-    views_[i]->setZoom(s.value(QString("canvas/%1/zoom").arg(i), 1.0).toDouble());
-    const int key = i == 4 ? 400 + femCase_*10 + femField_ : i*100 + (i < 3 ? manualFields_[i] : 0);
+  manualSceneTabs_->setCurrentIndex(s.value("canvas/manualTabV2", 0).toInt());
+  femSceneTabs_->setCurrentIndex(s.value("canvas/femTab", 0).toInt());
+  for (int i = 0; i < 8; ++i) {
+    const QString zoomKey = QString("canvas/%1/zoom").arg(i);
+    if (s.contains(zoomKey)) views_[i]->setZoom(s.value(zoomKey).toDouble());
+    const int key = i == 4 ? 400 + femCase_*10 + femField_
+      : i == 5 ? 500 + manualFields_[0]
+      : i*100 + (i == 1 || i == 2 ? manualFields_[i] : 0);
     views_[i]->setDiagramHeight(diagramHeights_.value(key, 1.0));
     views_[i]->horizontalScrollBar()->setValue(s.value(QString("canvas/%1/x").arg(i), 0).toInt());
     views_[i]->verticalScrollBar()->setValue(s.value(QString("canvas/%1/y").arg(i), 0).toInt());
@@ -689,8 +825,12 @@ void MainWindow::saveUiSettings() {
   QVariantMap heights;
   for (auto it = diagramHeights_.begin(); it != diagramHeights_.end(); ++it)
     heights.insert(QString::number(it.key()), it.value());
-  for (int i = 0; i < 5; ++i) {
-    const int key = i == 4 ? 400 + femCase_*10 + femField_ : i*100 + (i < 3 ? manualFields_[i] : 0);
+  s.setValue("canvas/manualTabV2", manualSceneTabs_->currentIndex());
+  s.setValue("canvas/femTab", femSceneTabs_->currentIndex());
+  for (int i = 0; i < 8; ++i) {
+    const int key = i == 4 ? 400 + femCase_*10 + femField_
+      : i == 5 ? 500 + manualFields_[0]
+      : i*100 + (i == 1 || i == 2 ? manualFields_[i] : 0);
     heights.insert(QString::number(key), views_[i]->diagramHeight());
     s.setValue(QString("canvas/%1/zoom").arg(i), views_[i]->zoom());
     s.setValue(QString("canvas/%1/x").arg(i), views_[i]->horizontalScrollBar()->value());
@@ -738,9 +878,9 @@ void MainWindow::diagramEditor() {
   };
   connect(field, &QComboBox::currentIndexChanged, &dialog, [load] { load(); });
   form.addRow(tr("Эпюра"), field); form.addRow(tr("Тип"), kind);
-  form.addRow(tr("Начало со знаком"), left); form.addRow(tr("Конец со знаком"), right);
+  form.addRow(tr("x=0 (местная ось)"), left); form.addRow(tr("x=L (местная ось)"), right);
   form.addRow(tr("q с учётом выпуклости"), q); form.addRow(extremum);
-  form.addRow(new QLabel(tr("Плюс: нижние/правые волокна. Минус: верхние/левые.\n"
+  form.addRow(new QLabel(tr("Знаки задаются относительно местных осей стержня.\n"
                             "Для параболы проверяйте прогиб эпюры по правилу дождика.")));
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
   form.addRow(buttons);

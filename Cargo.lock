@@ -1863,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "mohr-frame"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "calamine",
  "csv",

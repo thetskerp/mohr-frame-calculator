@@ -261,8 +261,16 @@ impl FemResult {
         let mut updated = model.clone();
         updated.target_node = target_index;
         for (i, rod) in updated.rods.iter_mut().enumerate() {
-            let actual = &self.actual.members[i];
-            rod.load_diagram = moment_diagram(actual)?;
+            let reverse = model.local_axis_starts_at_end(rod)?;
+            let stored = |member: &MemberResult| {
+                if reverse {
+                    member.reversed()
+                } else {
+                    member.clone()
+                }
+            };
+            let actual = stored(&self.actual.members[i]);
+            rod.load_diagram = moment_diagram(&actual)?;
             rod.normal_diagram = linear_diagram(actual.at(0.0).n, actual.at(actual.length).n)?;
             rod.shear_diagram = linear_diagram(actual.at(0.0).q, actual.at(actual.length).q)?;
             for (case, m, n) in [
@@ -283,7 +291,8 @@ impl FemResult {
                 ),
             ] {
                 if let Some(case) = case {
-                    *m = moment_diagram(case)?;
+                    let case = stored(case);
+                    *m = moment_diagram(&case)?;
                     *n = linear_diagram(case.at(0.0).n, case.at(case.length).n)?;
                 } else {
                     *m = Diagram::default();
@@ -417,6 +426,29 @@ fn moment_diagram(member: &MemberResult) -> Result<Diagram, String> {
     )
 }
 impl MemberResult {
+    /// Меняет начало местной X на другой физический конец стержня.
+    /// Нагрузки и узловые силы остаются приложенными в тех же местах.
+    pub fn reversed(&self) -> Self {
+        let f = self.end_forces;
+        Self {
+            length: self.length,
+            end_forces: [-f[3], -f[4], f[5], -f[0], -f[1], f[2]],
+            qx_local: -self.qx_local,
+            qy_local: -self.qy_local,
+            point_loads_local: self
+                .point_loads_local
+                .iter()
+                .rev()
+                .map(|p| PointLoad {
+                    xi: 1.0 - p.xi,
+                    fx: -p.fx,
+                    fy: -p.fy,
+                    mz: p.mz,
+                })
+                .collect(),
+        }
+    }
+
     /// Усилия в сечении по равновесию левой части стержня.
     pub fn at(&self, x: f64) -> SectionForces {
         let x = x.clamp(0.0, self.length);
@@ -524,11 +556,17 @@ impl LoadCaseResult {
     ) -> Vec<NodeReactionStep> {
         let mut sums = vec![[0.0; 3]; model.nodes.len()];
         for (rod, member) in model.rods.iter().zip(&self.members) {
-            let a = model.nodes[rod.start_node].position;
-            let b = model.nodes[rod.end_node].position;
+            let reversed = model.local_axis_starts_at_end(rod).unwrap_or(false);
+            let (start, end) = if reversed {
+                (rod.end_node, rod.start_node)
+            } else {
+                (rod.start_node, rod.end_node)
+            };
+            let a = model.nodes[start].position;
+            let b = model.nodes[end].position;
             let c = (b.x - a.x) / member.length;
             let s = (b.y - a.y) / member.length;
-            for (node, offset) in [(rod.start_node, 0), (rod.end_node, 3)] {
+            for (node, offset) in [(start, 0), (end, 3)] {
                 let f = &member.end_forces;
                 sums[node][0] += c * f[offset] - s * f[offset + 1];
                 sums[node][1] += s * f[offset] + c * f[offset + 1];
@@ -609,6 +647,20 @@ impl FemProject {
                     .iter()
                     .find(|x| x.id == rod.id && x.start_id == a && x.end_id == b)
                     .cloned()
+                    .or_else(|| {
+                        self.members
+                            .iter()
+                            .find(|x| x.id == rod.id && x.start_id == b && x.end_id == a)
+                            .cloned()
+                            .map(|mut member| {
+                                member.start_id = a.into();
+                                member.end_id = b.into();
+                                for load in &mut member.point_loads {
+                                    load.xi = 1.0 - load.xi;
+                                }
+                                member
+                            })
+                    })
                     .unwrap_or_else(|| FemMember::blank(rod.id.clone(), a.into(), b.into()))
             })
             .collect();
@@ -677,7 +729,7 @@ impl FemProject {
                 "рама имеет недостаточно связей для статически определимого расчёта".into(),
             );
         }
-        let actual = prepared.solve_case(self, None)?;
+        let mut actual = prepared.solve_case(self, None)?;
         if !numeric && redundancy > 0 {
             return Err(format!(
                 "рама статически неопределима (лишних связей/контуров: {redundancy}); для её эпюр задайте численные EA и EI всех стержней"
@@ -702,6 +754,16 @@ impl FemProject {
                     component,
                     result: prepared.solve_case(self, Some((target, component)))?,
                 });
+            }
+        }
+        // Матрица собирается в порядке сохранённых концов; представление
+        // усилий переводится в устойчивые местные оси после решения СЛАУ.
+        for (index, rod) in model.rods.iter().enumerate() {
+            if model.local_axis_starts_at_end(rod)? {
+                actual.members[index] = actual.members[index].reversed();
+                for unit in &mut units {
+                    unit.result.members[index] = unit.result.members[index].reversed();
+                }
             }
         }
         Ok(FemResult {
@@ -1348,6 +1410,107 @@ mod tests {
             result.actual.displacements[0][2],
             -5.0 * 4.0_f64.powi(3) / (24.0 * 10.0),
         );
+    }
+
+    #[test]
+    fn local_axes_ignore_stored_endpoint_order_and_can_be_inverted() {
+        let (model, mut input) = beam(4.0);
+        input.nodes[0].support = SupportKind::Pin;
+        input.nodes[1].support = SupportKind::Roller;
+        input.members[0].qy = -3.0;
+        input.members[0].point_loads.push(PointLoad {
+            xi: 0.25,
+            fx: 2.0,
+            fy: -4.0,
+            mz: 1.0,
+        });
+        let reference = input.solve(&model).unwrap();
+
+        let mut reversed_model = model.clone();
+        reversed_model.rods[0].start_node = 1;
+        reversed_model.rods[0].end_node = 0;
+        let mut reversed_input = input.clone();
+        reversed_input.members[0].start_id = "B".into();
+        reversed_input.members[0].end_id = "A".into();
+        reversed_input.members[0].point_loads[0].xi = 0.75;
+        let reversed = reversed_input.solve(&reversed_model).unwrap();
+        assert!(reversed_model
+            .local_axis_starts_at_end(&reversed_model.rods[0])
+            .unwrap());
+        for x in [0.5, 2.0, 3.5] {
+            let a = reference.actual.members[0].at(x);
+            let b = reversed.actual.members[0].at(x);
+            near(a.n, b.n);
+            near(a.q, b.q);
+            near(a.m, b.m);
+        }
+        for (a, b) in reference
+            .actual
+            .reactions
+            .iter()
+            .zip(&reversed.actual.reactions)
+        {
+            for (a, b) in a.iter().zip(b) {
+                near(*a, *b);
+            }
+        }
+        for (a, b) in reference
+            .actual
+            .reaction_steps(&model, &input, None)
+            .iter()
+            .zip(
+                reversed
+                    .actual
+                    .reaction_steps(&reversed_model, &reversed_input, None),
+            )
+        {
+            for (a, b) in a.member_end_forces.iter().zip(b.member_end_forces) {
+                near(*a, b);
+            }
+        }
+
+        reversed_model.rods[0].local_axis_inverted = true;
+        let inverted = reversed_input.solve(&reversed_model).unwrap();
+        assert!(!reversed_model
+            .local_axis_starts_at_end(&reversed_model.rods[0])
+            .unwrap());
+        for x in [0.5, 2.0, 3.5] {
+            let a = reference.actual.members[0].at(x);
+            let b = inverted.actual.members[0].at(4.0 - x);
+            near(a.n, b.n);
+            near(a.q, b.q);
+            near(a.m, -b.m);
+        }
+    }
+
+    #[test]
+    fn axis_inversion_keeps_transferred_mohr_diagrams_in_stored_geometry() {
+        let (model, mut input) = beam(4.0);
+        input.nodes[0].support = SupportKind::Pin;
+        input.nodes[1].support = SupportKind::Roller;
+        input.members[0].qy = -5.0;
+        let reference = input
+            .solve(&model)
+            .unwrap()
+            .apply_to_model(&model, &input)
+            .unwrap();
+        let mut inverted_model = model.clone();
+        inverted_model.rods[0].local_axis_inverted = true;
+        let inverted = input
+            .solve(&inverted_model)
+            .unwrap()
+            .apply_to_model(&inverted_model, &input)
+            .unwrap();
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            near(
+                reference.rods[0].load_diagram.value_at(4.0, t),
+                inverted.rods[0].load_diagram.value_at(4.0, t),
+            );
+            near(
+                reference.rods[0].shear_diagram.value_at(4.0, t),
+                inverted.rods[0].shear_diagram.value_at(4.0, t),
+            );
+        }
     }
 
     #[test]

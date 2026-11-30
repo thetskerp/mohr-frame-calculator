@@ -18,6 +18,7 @@ class QComboBox;
 class QSpinBox;
 class QDoubleSpinBox;
 class QLineEdit;
+class QLabel;
 class QThread;
 
 class MainWindow final : public QMainWindow {
@@ -31,6 +32,7 @@ private:
   void refresh();
   void refreshScene();
   void refreshInspector();
+  void refreshAxisDescription();
   void refreshResults();
   void selectObject(bool rod, int index);
   void newProject();
@@ -58,7 +60,12 @@ private:
 
   rust::Box<mohr::Document> document_;
   QTabWidget *tabs_ = nullptr;
-  FrameView *views_[5] = {};
+  // 0..4 — основные страницы, 5 — ручные эпюры, 6 — схема МКЭ, 7 — местные оси.
+  FrameView *views_[8] = {};
+  QTabWidget *manualSceneTabs_ = nullptr;
+  QTabWidget *femSceneTabs_ = nullptr;
+  QComboBox *axisRodChoice_ = nullptr;
+  QLabel *axisDescription_ = nullptr;
   QTreeWidget *tree_ = nullptr;
   QWidget *inspector_ = nullptr;
   QFormLayout *inspectorForm_ = nullptr;

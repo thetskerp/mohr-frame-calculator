@@ -9,12 +9,13 @@
 #include <QFontDatabase>
 #include <QAction>
 #include <QSettings>
+#include <QTabWidget>
 
 int main(int argc, char **argv) {
   QApplication app(argc, argv);
   app.setApplicationName("Mohr Frame");
   app.setOrganizationName("Mohr Frame");
-  app.setApplicationVersion("0.9.1");
+  app.setApplicationVersion("0.9.2");
   QApplication::setStyle(QStyleFactory::create("Fusion"));
   app.setFont(QFont("Arial", 10));
   QFontDatabase::addApplicationFont(":/fonts/OpenGostTypeA-Regular.ttf");
@@ -26,11 +27,13 @@ int main(int argc, char **argv) {
   bool smoke = false;
   bool geometrySmoke = false;
   bool propertySmoke = false;
+  bool axesSmoke = false;
   for (int i = 1; i < argc; ++i) {
     const QString arg = QString::fromLocal8Bit(argv[i]);
     if (arg == "--smoke-test") smoke = true;
     else if (arg == "--smoke-geometry") geometrySmoke = true;
     else if (arg == "--smoke-property") propertySmoke = true;
+    else if (arg == "--smoke-axes") axesSmoke = true;
     else if (arg.startsWith("--screenshot=")) screenshot = arg.mid(13);
     else file = arg;
   }
@@ -42,6 +45,13 @@ int main(int argc, char **argv) {
                                                 : "Табличное задание точек и стержней")) {
         action->trigger();
         break;
+      }
+    }
+  });
+  if (axesSmoke) QTimer::singleShot(100, &window, [&window] {
+    for (auto *tabs : window.findChildren<QTabWidget*>()) {
+      for (int index = 0; index < tabs->count(); ++index) {
+        if (tabs->tabText(index) == "Местные оси") tabs->setCurrentIndex(index);
       }
     }
   });

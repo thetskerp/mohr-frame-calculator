@@ -43,6 +43,8 @@ pub mod ffi {
         end: u32,
         hinge_start: bool,
         hinge_end: bool,
+        local_axis_inverted: bool,
+        local_axis_from_end: bool,
         h: f64,
         ei_preset: i32,
         alpha_preset: i32,
@@ -151,6 +153,11 @@ pub mod ffi {
         fn document_target_node(document: &Document) -> u32;
         fn document_nodes(document: &Document) -> Vec<NodeDto>;
         fn document_rods(document: &Document) -> Vec<RodDto>;
+        fn document_set_local_axis_inverted(
+            document: &mut Document,
+            index: u32,
+            inverted: bool,
+        ) -> Result<()>;
         fn document_properties(document: &Document, alpha: bool) -> Vec<PropertyDto>;
         fn document_replace_properties(
             document: &mut Document,
@@ -398,6 +405,12 @@ fn document_rods(document: &Document) -> Vec<ffi::RodDto> {
                 end: rod.end_node as u32,
                 hinge_start: rod.release_start_moment,
                 hinge_end: rod.release_end_moment,
+                local_axis_inverted: rod.local_axis_inverted,
+                local_axis_from_end: document
+                    .data
+                    .model
+                    .local_axis_starts_at_end(rod)
+                    .unwrap_or(false),
                 h: rod.section_height,
                 ei_preset: rod.rigidity_preset_id.map_or(-1, |id| id as i32),
                 alpha_preset: rod.thermal_preset_id.map_or(-1, |id| id as i32),
@@ -485,15 +498,26 @@ fn document_diagram(document: &Document, rod: u32, field: u8) -> Result<ffi::Dia
         .get(rod as usize)
         .ok_or("стержень не найден")?;
     let diagram = selected_diagram(rod, field).ok_or("неизвестная эпюра")?;
+    let reverse = document.data.model.local_axis_starts_at_end(rod)?;
+    let sign = if reverse && matches!(field, 0 | 3 | 4 | 5) {
+        -1.0
+    } else {
+        1.0
+    };
+    let (left, right) = if reverse {
+        (sign * diagram.right_value(), sign * diagram.left_value())
+    } else {
+        (diagram.left_value(), diagram.right_value())
+    };
     Ok(ffi::DiagramDto {
         kind: match diagram.kind {
             DiagramKind::Constant => 0,
             DiagramKind::Linear => 1,
             DiagramKind::Parabolic => 2,
         },
-        left: diagram.left_value(),
-        right: diagram.right_value(),
-        q_signed: diagram.q.unwrap_or(0.0) * diagram.q_fiber.map_or(0.0, FiberSide::sign),
+        left,
+        right,
+        q_signed: sign * diagram.q.unwrap_or(0.0) * diagram.q_fiber.map_or(0.0, FiberSide::sign),
         extremum: diagram.has_extremum,
     })
 }
@@ -597,6 +621,16 @@ fn document_manual_curve(document: &Document, field: u8) -> Vec<ffi::CurvePointD
         .enumerate()
         .flat_map(|(index, rod)| {
             let length = document.data.model.rod_length(rod).unwrap_or(1.0);
+            let reverse = document
+                .data
+                .model
+                .local_axis_starts_at_end(rod)
+                .unwrap_or(false);
+            let sign = if reverse && matches!(field, 0 | 3 | 4 | 5) {
+                -1.0
+            } else {
+                1.0
+            };
             selected_diagram(rod, field)
                 .into_iter()
                 .flat_map(move |diagram| {
@@ -605,7 +639,7 @@ fn document_manual_curve(document: &Document, field: u8) -> Vec<ffi::CurvePointD
                         ffi::CurvePointDto {
                             rod_index: index as u32,
                             t,
-                            value: diagram.value_at(length, t),
+                            value: sign * diagram.value_at(length, t),
                         }
                     })
                 })
@@ -639,9 +673,16 @@ fn document_fem_curve(document: &Document, load_case: u8, field: u8) -> Vec<ffi:
         .iter()
         .enumerate()
         .flat_map(|(index, member)| {
+            let reversed = document
+                .data
+                .model
+                .rods
+                .get(index)
+                .and_then(|rod| document.data.model.local_axis_starts_at_end(rod).ok())
+                .unwrap_or(false);
             (0..=80).map(move |sample| {
                 let t = sample as f64 / 80.0;
-                let section = member.at(member.length * t);
+                let section = member.at(member.length * if reversed { 1.0 - t } else { t });
                 ffi::CurvePointDto {
                     rod_index: index as u32,
                     t,
@@ -692,10 +733,23 @@ fn document_fem_details(document: &Document) -> String {
             }
         }
         for (index, member) in case.members.iter().enumerate() {
-            let name = &document.data.model.rods[index].id;
+            let rod = &document.data.model.rods[index];
+            let name = &rod.id;
+            let (from, to) = if document
+                .data
+                .model
+                .local_axis_starts_at_end(rod)
+                .unwrap_or(false)
+            {
+                (rod.end_node, rod.start_node)
+            } else {
+                (rod.start_node, rod.end_node)
+            };
             let [n, q, m] = member.calculation_formulas();
             text.push_str(&format!(
-                "\nСтержень {name}, L={}\nN(x) = {n}\nQ(x) = {q}\nM(x) = {m}\n",
+                "\nСтержень {name}, местная X: {} → {}, L={}\nN(x) = {n}\nQ(x) = {q}\nM(x) = {m}\n",
+                document.data.model.nodes[from].id,
+                document.data.model.nodes[to].id,
                 crate::format_number(member.length)
             ));
             for (point, forces) in member.calculation_samples() {
@@ -933,26 +987,72 @@ fn document_set_rod(
     alpha_preset: i32,
 ) -> Result<(), String> {
     let old = document.data.model.clone();
-    let rod = document
-        .data
-        .model
+    let mut rod = old
         .rods
-        .get_mut(index as usize)
+        .get(index as usize)
+        .cloned()
         .ok_or("стержень не найден")?;
+    let swapped = rod.start_node == end as usize && rod.end_node == start as usize;
+    let unchanged_hinges =
+        hinge_start == rod.release_start_moment && hinge_end == rod.release_end_moment;
+    if swapped {
+        reverse_rod_diagrams(&mut rod)?;
+    }
     rod.id = id.trim().into();
     rod.start_node = start as usize;
     rod.end_node = end as usize;
     rod.section_height = h;
-    rod.release_start_moment = hinge_start;
-    rod.release_end_moment = hinge_end;
+    rod.release_start_moment = if swapped && unchanged_hinges {
+        hinge_end
+    } else {
+        hinge_start
+    };
+    rod.release_end_moment = if swapped && unchanged_hinges {
+        hinge_start
+    } else {
+        hinge_end
+    };
     rod.rigidity_preset_id = (ei_preset >= 0).then_some(ei_preset as u32);
     rod.thermal_preset_id = (alpha_preset >= 0).then_some(alpha_preset as u32);
+    document.data.model.rods[index as usize] = rod;
     if let Err(error) = document.data.model.validate() {
         document.data.model = old;
         return Err(error);
     }
     document.data.fem.reconcile(&document.data.model);
     changed(document);
+    Ok(())
+}
+
+fn reverse_rod_diagrams(rod: &mut Rod) -> Result<(), String> {
+    rod.load_diagram = rod.load_diagram.reversed_with_sign(true)?;
+    rod.unit_x_diagram = rod.unit_x_diagram.reversed_with_sign(true)?;
+    rod.unit_y_diagram = rod.unit_y_diagram.reversed_with_sign(true)?;
+    rod.unit_rotation_diagram = rod.unit_rotation_diagram.reversed_with_sign(true)?;
+    rod.normal_diagram = rod.normal_diagram.reversed_with_sign(false)?;
+    rod.shear_diagram = rod.shear_diagram.reversed_with_sign(false)?;
+    rod.unit_normal_x_diagram = rod.unit_normal_x_diagram.reversed_with_sign(false)?;
+    rod.unit_normal_y_diagram = rod.unit_normal_y_diagram.reversed_with_sign(false)?;
+    rod.unit_normal_rotation_diagram =
+        rod.unit_normal_rotation_diagram.reversed_with_sign(false)?;
+    Ok(())
+}
+
+fn document_set_local_axis_inverted(
+    document: &mut Document,
+    index: u32,
+    inverted: bool,
+) -> Result<(), String> {
+    let rod = document
+        .data
+        .model
+        .rods
+        .get_mut(index as usize)
+        .ok_or("стержень не найден")?;
+    if rod.local_axis_inverted != inverted {
+        rod.local_axis_inverted = inverted;
+        changed(document);
+    }
     Ok(())
 }
 
@@ -1007,10 +1107,13 @@ fn document_replace_geometry(
     model.rods = rods
         .iter()
         .enumerate()
-        .map(|(index, item)| {
+        .map(|(index, item)| -> Result<Rod, String> {
             let mut rod = old.rods.get(index).cloned().unwrap_or_else(|| {
                 Rod::blank(String::new(), item.start as usize, item.end as usize)
             });
+            if rod.start_node == item.end as usize && rod.end_node == item.start as usize {
+                reverse_rod_diagrams(&mut rod)?;
+            }
             rod.id = item.id.trim().into();
             rod.start_node = item.start as usize;
             rod.end_node = item.end as usize;
@@ -1021,9 +1124,9 @@ fn document_replace_geometry(
                 rod.rigidity_preset_id = model.rigidity_presets.first().map(|value| value.id);
                 rod.thermal_preset_id = model.thermal_presets.first().map(|value| value.id);
             }
-            rod
+            Ok(rod)
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     if model.nodes.is_empty() {
         model.target_node = 0;
     } else {
@@ -1074,6 +1177,13 @@ fn document_replace_geometry(
                     qy: 0.0,
                     point_loads: Vec::new(),
                 });
+            if old.rods.get(index).is_some_and(|previous| {
+                previous.start_node == rod.end_node && previous.end_node == rod.start_node
+            }) {
+                for load in &mut item.point_loads {
+                    load.xi = 1.0 - load.xi;
+                }
+            }
             item.id = rod.id.clone();
             item.start_id = start.clone();
             item.end_id = end.clone();
@@ -1330,6 +1440,23 @@ fn document_set_diagram(
     if !q_signed.is_finite() {
         return Err("q некорректно".into());
     }
+    let selected = document
+        .data
+        .model
+        .rods
+        .get(rod as usize)
+        .ok_or("стержень не найден")?;
+    let reverse = document.data.model.local_axis_starts_at_end(selected)?;
+    let sign = if reverse && matches!(field, 0 | 3 | 4 | 5) {
+        -1.0
+    } else {
+        1.0
+    };
+    let (left, right, q_signed) = if reverse {
+        (sign * right, sign * left, sign * q_signed)
+    } else {
+        (left, right, q_signed)
+    };
     let q = (kind == DiagramKind::Parabolic).then_some(q_signed.abs());
     let q_fiber = if kind == DiagramKind::Parabolic {
         Some(if q_signed < 0.0 {
@@ -1595,6 +1722,62 @@ fn document_apply_import(document: &mut Document, draft: Box<ImportDraft>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_diagram_editor_uses_local_axis_for_reversed_rod() {
+        let mut document = new_document();
+        document_add_node(&mut document, "A", 4.0, 0.0).unwrap();
+        document_add_node(&mut document, "B", 0.0, 0.0).unwrap();
+        document_add_rod(&mut document, "AB", 0, 1).unwrap();
+        assert!(document_rods(&document)[0].local_axis_from_end);
+
+        document_set_diagram(&mut document, 0, 0, 2, 2.0, 6.0, 4.0, true).unwrap();
+        let moment = document_diagram(&document, 0, 0).unwrap();
+        assert_eq!((moment.left, moment.right), (2.0, 6.0));
+        assert_eq!(moment.q_signed, 4.0);
+        let stored = &document.data.model.rods[0].load_diagram;
+        assert_eq!((stored.left_value(), stored.right_value()), (-6.0, -2.0));
+        assert_eq!(stored.q_fiber, Some(FiberSide::UpperOrLeft));
+        let curve = document_manual_curve(&document, 0);
+        assert_eq!((curve[0].value, curve[40].value), (6.0, 2.0));
+        assert_eq!(curve[20].value, 12.0);
+
+        document_set_diagram(&mut document, 0, 1, 1, 3.0, 5.0, 0.0, false).unwrap();
+        let axial = document_diagram(&document, 0, 1).unwrap();
+        assert_eq!((axial.left, axial.right), (3.0, 5.0));
+        document_set_local_axis_inverted(&mut document, 0, true).unwrap();
+        assert!(!document_rods(&document)[0].local_axis_from_end);
+
+        document.data.fem.members[0].point_loads.push(PointLoad {
+            xi: 0.25,
+            fx: 1.0,
+            fy: 0.0,
+            mz: 0.0,
+        });
+        let before = document_manual_curve(&document, 0);
+        document_set_rod(&mut document, 0, "AB", 1, 0, 0.5, false, false, -1, -1).unwrap();
+        let after = document_manual_curve(&document, 0);
+        assert_eq!(before[0].value, after[40].value);
+        assert_eq!(before[20].value, after[20].value);
+        assert_eq!(before[40].value, after[0].value);
+        assert_eq!(document.data.fem.members[0].point_loads[0].xi, 0.75);
+    }
+
+    #[test]
+    fn swapping_rod_ends_keeps_hinge_at_the_same_node() {
+        let mut document = new_document();
+        document_add_node(&mut document, "A", 0.0, 0.0).unwrap();
+        document_add_node(&mut document, "B", 1.0, 0.0).unwrap();
+        document_add_node(&mut document, "C", 2.0, 0.0).unwrap();
+        document_add_rod(&mut document, "AB", 0, 1).unwrap();
+        document_add_rod(&mut document, "BC", 1, 2).unwrap();
+        document_set_rod(&mut document, 0, "AB", 0, 1, 0.5, false, true, -1, -1).unwrap();
+        assert!(document.data.model.is_internal_hinge_node(1));
+        document_set_rod(&mut document, 0, "AB", 1, 0, 0.5, false, true, -1, -1).unwrap();
+        assert!(document.data.model.rods[0].release_start_moment);
+        assert!(!document.data.model.rods[0].release_end_moment);
+        assert!(document.data.model.is_internal_hinge_node(1));
+    }
 
     #[test]
     fn property_table_replaces_both_catalogues_and_assignments_atomically() {

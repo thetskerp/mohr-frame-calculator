@@ -323,6 +323,31 @@ impl Diagram {
         self.right.signed_value()
     }
 
+    /// Переводит сохранённую функцию при перестановке физических концов стержня.
+    /// Для M одновременно меняется знак: нормаль от старого начала разворачивается.
+    pub fn reversed_with_sign(&self, negate: bool) -> Result<Self, String> {
+        let sign = if negate { -1.0 } else { 1.0 };
+        let q_fiber = self.q_fiber.map(|fiber| {
+            if !negate {
+                fiber
+            } else {
+                match fiber {
+                    FiberSide::UpperOrLeft => FiberSide::LowerOrRight,
+                    FiberSide::LowerOrRight => FiberSide::UpperOrLeft,
+                    FiberSide::OnAxis => FiberSide::OnAxis,
+                }
+            }
+        });
+        Self::new(
+            self.kind,
+            Ordinate::from_signed(sign * self.right_value())?,
+            Ordinate::from_signed(sign * self.left_value())?,
+            self.q,
+            q_fiber,
+            self.has_extremum,
+        )
+    }
+
     /// Ордината в середине участка.
     ///
     /// Для параболы поправка qL²/8 получает знак стороны, в которую
@@ -521,6 +546,9 @@ pub struct Rod {
     pub id: String,
     pub start_node: usize,
     pub end_node: usize,
+    /// Разворот местных X и Y на 180° относительно автоматического направления.
+    #[serde(default)]
+    pub local_axis_inverted: bool,
     /// Освобождение изгибающего момента на начальном конце стержня.
     #[serde(default)]
     pub release_start_moment: bool,
@@ -573,6 +601,7 @@ impl Rod {
             id,
             start_node,
             end_node,
+            local_axis_inverted: false,
             release_start_moment: false,
             release_end_moment: false,
             rigidity_preset_id: None,
@@ -1182,6 +1211,26 @@ impl StructuralModel {
                 PropertyValue::from_number(base * rod.thermal_expansion_factor)
             }
         })
+    }
+
+    /// Начало местной X: вправо, для вертикали вверх; инверсия разворачивает X/Y.
+    pub fn local_axis_starts_at_end(&self, rod: &Rod) -> Result<bool, String> {
+        let start = self
+            .nodes
+            .get(rod.start_node)
+            .ok_or_else(|| format!("стержень {}: нет начальной точки", rod.id))?
+            .position;
+        let end = self
+            .nodes
+            .get(rod.end_node)
+            .ok_or_else(|| format!("стержень {}: нет конечной точки", rod.id))?
+            .position;
+        let automatic_reverse = if (end.x - start.x).abs() <= EPS {
+            end.y < start.y
+        } else {
+            end.x < start.x
+        };
+        Ok(automatic_reverse ^ rod.local_axis_inverted)
     }
 
     pub fn rod_length(&self, rod: &Rod) -> Result<f64, String> {
@@ -2056,6 +2105,7 @@ mod tests {
                 id: "AB".into(),
                 start_node: 0,
                 end_node: 1,
+                local_axis_inverted: false,
                 release_start_moment: false,
                 release_end_moment: false,
                 rigidity_preset_id: None,
@@ -2281,6 +2331,7 @@ mod tests {
                 id: "AB".into(),
                 start_node: 0,
                 end_node: 1,
+                local_axis_inverted: false,
                 release_start_moment: false,
                 release_end_moment: false,
                 rigidity_preset_id: None,

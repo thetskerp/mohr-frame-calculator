@@ -47,6 +47,10 @@ public:
   void setDiagramHeight(double height);
   void setShowValues(bool visible);
   void setShowDimensions(bool visible);
+  void setDiagramOnly(bool enabled);
+  void setLocalAxisDirections(const QVector<bool> &fromEnd);
+  void setShowLocalAxes(bool enabled);
+  void setUseLocalAxesForDiagram(bool enabled);
   void beginUpdate() { batching_ = true; }
   void endUpdate() { batching_ = false; redraw(); }
   void resetView();
@@ -60,6 +64,7 @@ signals:
 protected:
   void wheelEvent(QWheelEvent *event) override;
   void mouseDoubleClickEvent(QMouseEvent *event) override;
+  void showEvent(QShowEvent *event) override;
 private:
   void redraw();
   QPointF screenPoint(int node) const;
@@ -75,6 +80,7 @@ private:
   QVector<QPointF> nodes_;
   QStringList nodeNames_;
   QVector<QPair<int, int>> rods_;
+  QVector<bool> localAxisFromEnd_;
   QStringList rodNames_;
   QVector<mohr::CurvePointDto> diagram_;
   QVector<mohr::ReactionDto> reactions_;
@@ -90,6 +96,9 @@ private:
   bool actualReactions_ = true;
   bool showValues_ = true;
   bool showDimensions_ = false;
+  bool diagramOnly_ = false;
+  bool showLocalAxes_ = false;
+  bool useLocalAxesForDiagram_ = false;
   bool fitPending_ = true;
   bool batching_ = false;
   double diagramHeight_ = 1.0;

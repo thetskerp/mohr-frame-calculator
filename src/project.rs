@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::view_state::CanvasViewState;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 const PROJECT_FORMAT_ID: &str = "mohr-frame-project";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,7 +106,7 @@ fn save_project_with_paths(paths: &ProjectPaths, data: &ProjectData) -> Result<P
         format: PROJECT_FORMAT_ID.into(),
         schema_version: CURRENT_SCHEMA_VERSION,
         created_with: env!("CARGO_PKG_VERSION").into(),
-        minimum_reader: "0.8.2".into(),
+        minimum_reader: "0.9.2".into(),
         data: data.clone(),
     };
     let text = ron::ser::to_string_pretty(&file, ron::ser::PrettyConfig::default())
@@ -521,6 +521,7 @@ mod tests {
                     id: "AB".into(),
                     start_node: 0,
                     end_node: 1,
+                    local_axis_inverted: false,
                     release_start_moment: false,
                     release_end_moment: false,
                     rigidity_preset_id: None,
@@ -619,6 +620,7 @@ mod tests {
         });
         data.model.rods[0].rigidity_preset_id = Some(7);
         data.model.rods[0].thermal_preset_id = Some(8);
+        data.model.rods[0].local_axis_inverted = true;
         data.view_state.camera.zoom = 2.5;
         data.view_state.ordinate_scales[3] = 1.75;
         data.model.supports.push(SupportMotion {
@@ -683,11 +685,13 @@ mod tests {
         assert!(text.contains("release_start_moment:false"));
         let text = text
             .replace("release_start_moment:false,", "")
-            .replace("release_end_moment:false,", "");
+            .replace("release_end_moment:false,", "")
+            .replace("local_axis_inverted:false,", "");
         let (loaded, migrated) = deserialize_project_text(&text).unwrap();
         assert!(migrated);
         assert!(!loaded.model.rods[0].release_start_moment);
         assert!(!loaded.model.rods[0].release_end_moment);
+        assert!(!loaded.model.rods[0].local_axis_inverted);
     }
 
     #[test]

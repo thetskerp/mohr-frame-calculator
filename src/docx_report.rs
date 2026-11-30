@@ -106,10 +106,20 @@ pub fn build_fem_word_report(
             .rods
             .iter()
             .map(|r| {
+                let reversed = model.local_axis_starts_at_end(r).unwrap_or(false);
+                let (axis_start, axis_end) = if reversed {
+                    (r.end_node, r.start_node)
+                } else {
+                    (r.start_node, r.end_node)
+                };
                 vec![
                     r.id.clone(),
                     model.nodes[r.start_node].id.clone(),
                     model.nodes[r.end_node].id.clone(),
+                    format!(
+                        "{} → {}",
+                        model.nodes[axis_start].id, model.nodes[axis_end].id
+                    ),
                     format_number(model.rod_length(r).unwrap_or(0.0)),
                     if r.release_start_moment {
                         "шарнир".into()
@@ -125,7 +135,15 @@ pub fn build_fem_word_report(
             })
             .collect::<Vec<_>>();
         body.push_str(&table(
-            &["Стержень", "Начало", "Конец", "L", "Начало M", "Конец M"],
+            &[
+                "Стержень",
+                "Начало",
+                "Конец",
+                "Местная X",
+                "L",
+                "Начало M",
+                "Конец M",
+            ],
             &rows,
         ));
         let rid = images.len() + 2;
@@ -407,7 +425,7 @@ fn append_fem_diagram(
             ]
         })
         .collect::<Vec<_>>();
-    body.push_str(&table(&["Стержень", "Начало", "Середина", "Конец"], &rows));
+    body.push_str(&table(&["Стержень", "x=0", "x=L/2", "x=L"], &rows));
     body.push_str(&paragraph("Подробные формулы усилий в локальной координате x: H(x−a)=0 слева от нагрузки и 1 справа. Приведены характерные сечения и внутренние экстремумы момента.", None, false));
     for (rod, member) in model.rods.iter().zip(&case.members) {
         body.push_str(&heading(
@@ -505,8 +523,19 @@ fn render_fem_epure_png(
     let ink = Rgb([45, 54, 64]);
     let color = quantity.color();
     for (rod, member) in model.rods.iter().zip(&case.members) {
-        let a = model.nodes[rod.start_node].position;
-        let b = model.nodes[rod.end_node].position;
+        let reversed = model.local_axis_starts_at_end(rod)?;
+        let a = model.nodes[if reversed {
+            rod.end_node
+        } else {
+            rod.start_node
+        }]
+        .position;
+        let b = model.nodes[if reversed {
+            rod.start_node
+        } else {
+            rod.end_node
+        }]
+        .position;
         let start = point(a.x, a.y);
         let end = point(b.x, b.y);
         draw_line(&mut image, start, end, ink, 3);
@@ -929,11 +958,13 @@ fn build_document_xml(
     for rod in &model.rods {
         let start = &model.nodes[rod.start_node].id;
         let end = &model.nodes[rod.end_node].id;
+        let reverse = model.local_axis_starts_at_end(rod)?;
+        let (axis_start, axis_end) = if reverse { (end, start) } else { (start, end) };
         let length = model.rod_length(rod)?;
         let temperature = rod.temperature.unwrap_or_default();
         let mut row = vec![
             rod.id.clone(),
-            format!("{start}–{end}"),
+            format!("{start}–{end}; x: {axis_start}→{axis_end}"),
             format_number(length),
         ];
         if force_present {
@@ -957,9 +988,9 @@ fn build_document_xml(
         rod_rows.push(row);
         diagram_rows.push(vec![
             rod.id.clone(),
-            diagram_values(&rod.load_diagram, length),
-            diagram_values(&rod.normal_diagram, length),
-            diagram_values(&rod.shear_diagram, length),
+            diagram_values(&rod.load_diagram, length, reverse, true),
+            diagram_values(&rod.normal_diagram, length, reverse, false),
+            diagram_values(&rod.shear_diagram, length, reverse, false),
         ]);
     }
     body.push_str(&caption("Таблица 2  Геометрия и параметры стержней"));
@@ -973,7 +1004,7 @@ fn build_document_xml(
     body.push_str(&table(&rod_headers, &rod_rows));
     body.push_str(&caption("Таблица 3  Заданные эпюры M, N и Q"));
     body.push_str(&table(
-        &["Стержень", "M  L; L/2; R", "N  L; L/2; R", "Q  L; L/2; R"],
+        &["Стержень", "M  0; L/2; L", "N  0; L/2; L", "Q  0; L/2; L"],
         &diagram_rows,
     ));
 
@@ -1576,12 +1607,13 @@ fn hotter_side_text(side: Option<FiberSide>) -> &'static str {
     }
 }
 
-fn diagram_values(diagram: &Diagram, length: f64) -> String {
+fn diagram_values(diagram: &Diagram, length: f64, reverse: bool, moment: bool) -> String {
+    let sign = if reverse && moment { -1.0 } else { 1.0 };
     format!(
         "{}; {}; {}",
-        format_number(diagram.left_value()),
-        format_number(diagram.midpoint_value(length)),
-        format_number(diagram.right_value())
+        format_number(sign * diagram.value_at(length, if reverse { 1.0 } else { 0.0 })),
+        format_number(sign * diagram.midpoint_value(length)),
+        format_number(sign * diagram.value_at(length, if reverse { 0.0 } else { 1.0 }))
     )
 }
 
@@ -1736,7 +1768,11 @@ fn core_properties_xml() -> &'static str {
 }
 
 fn app_properties_xml() -> &'static str {
-    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>Mohr Frame</Application><AppVersion>0.8.0</AppVersion></Properties>"#
+    concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>Mohr Frame</Application><AppVersion>"#,
+        env!("CARGO_PKG_VERSION"),
+        r#"</AppVersion></Properties>"#
+    )
 }
 
 fn styles_xml() -> &'static str {
@@ -2185,6 +2221,7 @@ mod tests {
                 id: "AB".into(),
                 start_node: 0,
                 end_node: 1,
+                local_axis_inverted: false,
                 release_start_moment: false,
                 release_end_moment: false,
                 rigidity_preset_id: None,
