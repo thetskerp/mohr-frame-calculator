@@ -19,8 +19,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace {
+enum PointColumn { PointName, PointX, PointY, PointSupport, PointNormal, PointFx, PointFy, PointMz };
+enum RodColumn { RodName, RodStart, RodEnd, RodType, RodHeight, RodHingeStart,
+                 RodHingeEnd, RodQx, RodQy, RodEa, RodEi, RodTemperature,
+                 RodTUpper, RodTLower };
 QString text(const rust::String &value) {
   return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
 }
@@ -58,14 +63,30 @@ void checkCell(QTableWidget *table, int row, int column, bool checked) {
   });
   table->setCellWidget(row, column, box);
 }
+QComboBox *supportCell(QTableWidget *table, int row, int support) {
+  auto *box = new QComboBox;
+  box->addItems({QObject::tr("Нет"), QObject::tr("Заделка"),
+                 QObject::tr("Шарнирно-неподвижная"), QObject::tr("Шарнирно-подвижная"),
+                 QObject::tr("Скользящая заделка")});
+  box->setCurrentIndex(std::clamp(support, 0, 4));
+  table->setCellWidget(row, PointSupport, box);
+  return box;
+}
+QComboBox *typeCell(QTableWidget *table, int row, bool tie) {
+  auto *box = new QComboBox;
+  box->addItems({QObject::tr("Рамный стержень"), QObject::tr("Затяжка (идеальная)")});
+  box->setCurrentIndex(tie ? 1 : 0);
+  table->setCellWidget(row, RodType, box);
+  return box;
+}
 }
 
 GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
     : QDialog(parent), document_(document) {
-  setWindowTitle(tr("Табличное задание точек и стержней"));
-  resize(1380, 760);
+  setWindowTitle(tr("Табличное задание рамы и загружений"));
+  resize(1500, 800);
   auto *outer = new QVBoxLayout(this);
-  outer->addWidget(new QLabel(tr("Задайте количество точек и стержней, затем измените их параметры. Предварительный вид обновляется сразу.")));
+  outer->addWidget(new QLabel(tr("Задайте точки, стержни, опоры и нагрузки в таблицах. Затяжка передаёт только растяжение; её концы шарнирные, стойки остаются непрерывными.")));
   auto *splitter = new QSplitter(Qt::Horizontal);
   outer->addWidget(splitter, 1);
   auto *scroll = new QScrollArea;
@@ -85,9 +106,12 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
   pointRow->addStretch();
   pointLayout->addLayout(pointRow);
   points_ = new QTableWidget;
-  points_->setColumnCount(3);
-  points_->setHorizontalHeaderLabels({tr("Точка"), "X", "Y"});
-  points_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+  points_->setColumnCount(8);
+  points_->setHorizontalHeaderLabels({tr("Точка"), "X", "Y", tr("Опора"),
+    tr("Нормаль, °"), "Fx", "Fy", "Mz"});
+  points_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+  points_->horizontalHeader()->setDefaultSectionSize(95);
+  points_->setColumnWidth(PointSupport, 190);
   points_->setMinimumHeight(230);
   pointLayout->addWidget(points_);
   layout->addWidget(pointGroup);
@@ -102,14 +126,34 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
   rodRow->addStretch();
   rodLayout->addLayout(rodRow);
   rods_ = new QTableWidget;
-  rods_->setColumnCount(6);
+  rods_->setColumnCount(14);
   rods_->setHorizontalHeaderLabels({tr("Стержень"), tr("Начало"), tr("Конец"),
-    "h", tr("Шарнир в начале"), tr("Шарнир в конце")});
-  rods_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    tr("Тип"), "h", tr("Шарнир в начале"), tr("Шарнир в конце"),
+    "qX", "qY", "EA", "EI", tr("Температура"), "t₁", "t₂"});
+  rods_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+  rods_->horizontalHeader()->setDefaultSectionSize(95);
+  rods_->setColumnWidth(RodType, 160);
   rods_->setMinimumHeight(250);
   rodLayout->addWidget(rods_);
   layout->addWidget(rodGroup);
-  layout->addWidget(new QLabel(tr("Имена точек A…Z, AA… создаются автоматически. Имена стержней образуются по их концам; их можно изменить вручную.")));
+  auto *loadGroup = new QGroupBox(tr("3. Сосредоточенные нагрузки на стержнях"));
+  auto *loadLayout = new QVBoxLayout(loadGroup);
+  auto *loadRow = new QHBoxLayout;
+  loadRow->addWidget(new QLabel(tr("Количество нагрузок:")));
+  loadCount_ = new QSpinBox;
+  loadCount_->setRange(0, 500);
+  loadRow->addWidget(loadCount_);
+  loadRow->addStretch();
+  loadLayout->addLayout(loadRow);
+  loads_ = new QTableWidget;
+  loads_->setColumnCount(5);
+  loads_->setHorizontalHeaderLabels({tr("Стержень"), "x/L", "Fx", "Fy", "Mz"});
+  loads_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+  loads_->horizontalHeader()->setDefaultSectionSize(100);
+  loads_->setMinimumHeight(190);
+  loadLayout->addWidget(loads_);
+  layout->addWidget(loadGroup);
+  layout->addWidget(new QLabel(tr("Имена точек A…Z, AA… создаются автоматически. Имена стержней образуются по концам; их можно изменить вручную. EA=EI=0 означает аналитический режим для статически определимой схемы.")));
   layout->addStretch();
 
   auto *previewBox = new QGroupBox(tr("Предварительный вид рамы"));
@@ -118,7 +162,7 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
   preview_->setShowDimensions(true);
   previewLayout->addWidget(preview_);
   splitter->addWidget(previewBox);
-  splitter->setSizes({790, 570});
+  splitter->setSizes({1060, 420});
 
   message_ = new QLabel;
   message_->setStyleSheet("color: #ff7777;");
@@ -140,15 +184,29 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
     put(points_, row, 0, text(nodes[row].id));
     put(points_, row, 1, QString::number(nodes[row].x, 'g', 15));
     put(points_, row, 2, QString::number(nodes[row].y, 'g', 15));
+    auto *support = supportCell(points_, row, nodes[row].support);
+    connect(support, &QComboBox::currentIndexChanged, this, [this] { refreshPreview(); });
+    for (const auto [column, value] : {
+           std::pair{PointNormal, nodes[row].normal_deg}, std::pair{PointFx, nodes[row].fx},
+           std::pair{PointFy, nodes[row].fy}, std::pair{PointMz, nodes[row].mz}})
+      put(points_, row, column, QString::number(value, 'g', 15));
   }
   rodCount_->setValue(originalRodCount_);
   rods_->setRowCount(originalRodCount_);
   for (int row = 0; row < originalRodCount_; ++row) {
     const auto &rod = rods[row];
     put(rods_, row, 0, text(rod.id));
-    put(rods_, row, 3, QString::number(rod.h, 'g', 15));
-    checkCell(rods_, row, 4, rod.hinge_start);
-    checkCell(rods_, row, 5, rod.hinge_end);
+    auto *type = typeCell(rods_, row, rod.is_tie);
+    connect(type, &QComboBox::currentIndexChanged, this, [this, row] { updateRodType(row); });
+    put(rods_, row, RodHeight, QString::number(rod.h, 'g', 15));
+    checkCell(rods_, row, RodHingeStart, rod.hinge_start);
+    checkCell(rods_, row, RodHingeEnd, rod.hinge_end);
+    checkCell(rods_, row, RodTemperature, rod.has_temperature);
+    for (const auto [column, value] : {
+           std::pair{RodQx, rod.qx}, std::pair{RodQy, rod.qy},
+           std::pair{RodEa, rod.ea}, std::pair{RodEi, rod.ei},
+           std::pair{RodTUpper, rod.t_upper}, std::pair{RodTLower, rod.t_lower}})
+      put(rods_, row, column, QString::number(value, 'g', 15));
     const QString expected = (pointName(rod.start).size() == 1 && pointName(rod.end).size() == 1)
       ? pointName(rod.start) + pointName(rod.end)
       : pointName(rod.start) + "-" + pointName(rod.end);
@@ -160,13 +218,27 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
     endpoint(row, 2)->setCurrentIndex(rods[row].end);
     updateGeneratedName(row);
   }
+  const auto pointLoads = mohr::document_point_loads(document_);
+  originalLoadCount_ = static_cast<int>(pointLoads.size());
+  loadCount_->setValue(originalLoadCount_);
+  loads_->setRowCount(originalLoadCount_);
+  updateLoadSelectors();
+  for (int row = 0; row < originalLoadCount_; ++row) {
+    qobject_cast<QComboBox*>(loads_->cellWidget(row,0))->setCurrentIndex(pointLoads[row].rod);
+    for (const auto [column, value] : {std::pair{1, pointLoads[row].xi},
+           std::pair{2, pointLoads[row].fx}, std::pair{3, pointLoads[row].fy},
+           std::pair{4, pointLoads[row].mz}})
+      put(loads_, row, column, QString::number(value, 'g', 15));
+  }
   updating_ = false;
   for (int row = 0; row < originalRodCount_; ++row)
-    for (int column : {4, 5})
+    for (int column : {RodHingeStart, RodHingeEnd, RodTemperature})
       connect(qobject_cast<QCheckBox*>(rods_->cellWidget(row,column)), &QCheckBox::toggled,
               this, [this] { refreshPreview(); });
+  for (int row = 0; row < originalRodCount_; ++row) updateRodType(row);
   connect(pointCount_, &QSpinBox::valueChanged, this, [this](int count) { resizePoints(count); });
   connect(rodCount_, &QSpinBox::valueChanged, this, [this](int count) { resizeRods(count); });
+  connect(loadCount_, &QSpinBox::valueChanged, this, [this](int count) { resizeLoads(count); });
   connect(points_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) {
     if (updating_) return;
     if (item->column() == 0) updateRodSelectors();
@@ -176,8 +248,10 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
     if (updating_) return;
     if (item->column() == 0 && item->row() < generatedNames_.size())
       generatedNames_[item->row()] = false;
+    if (item->column() == 0) updateLoadSelectors();
     refreshPreview();
   });
+  connect(loads_, &QTableWidget::itemChanged, this, [this] { if (!updating_) refreshPreview(); });
   refreshPreview();
 }
 
@@ -186,6 +260,26 @@ QString GeometryEditor::pointName(int row) const {
 }
 QComboBox *GeometryEditor::endpoint(int row, int column) const {
   return qobject_cast<QComboBox*>(rods_->cellWidget(row, column));
+}
+QComboBox *GeometryEditor::rodType(int row) const {
+  return qobject_cast<QComboBox*>(rods_->cellWidget(row, RodType));
+}
+void GeometryEditor::updateRodType(int row) {
+  const bool tie = rodType(row) && rodType(row)->currentIndex() == 1;
+  const QSignalBlocker block(rods_);
+  if (tie) {
+    for (int column : {RodHingeStart, RodHingeEnd, RodTemperature})
+      qobject_cast<QCheckBox*>(rods_->cellWidget(row, column))->setChecked(false);
+    for (int column : {RodQx, RodQy, RodEa})
+      put(rods_, row, column, "0");
+  }
+  for (int column : {RodHingeStart, RodHingeEnd, RodTemperature})
+    rods_->cellWidget(row, column)->setEnabled(!tie);
+  for (int column : {RodHeight, RodQx, RodQy, RodEa, RodEi, RodTUpper, RodTLower})
+    rods_->item(row, column)->setFlags(tie
+      ? rods_->item(row, column)->flags() & ~Qt::ItemIsEditable
+      : rods_->item(row, column)->flags() | Qt::ItemIsEditable);
+  refreshPreview();
 }
 QString GeometryEditor::generatedRodName(int row) const {
   const auto *start = endpoint(row, 1);
@@ -226,6 +320,27 @@ void GeometryEditor::updateRodSelectors() {
     updateGeneratedName(row);
   }
   updating_ = wasUpdating;
+  if (loads_) updateLoadSelectors();
+}
+void GeometryEditor::updateLoadSelectors() {
+  if (!loads_) return;
+  const bool wasUpdating = updating_;
+  updating_ = true;
+  for (int row = 0; row < loads_->rowCount(); ++row) {
+    auto *combo = qobject_cast<QComboBox*>(loads_->cellWidget(row,0));
+    const int selected = combo ? combo->currentIndex() : 0;
+    if (!combo) {
+      combo = new QComboBox;
+      loads_->setCellWidget(row,0,combo);
+      connect(combo, &QComboBox::currentIndexChanged, this, [this] { refreshPreview(); });
+    }
+    const QSignalBlocker block(combo);
+    combo->clear();
+    for (int rod = 0; rod < rods_->rowCount(); ++rod)
+      combo->addItem(cell(rods_,rod,RodName));
+    combo->setCurrentIndex(std::clamp(selected, -1, combo->count()-1));
+  }
+  updating_ = wasUpdating;
 }
 void GeometryEditor::resizePoints(int count) {
   if (updating_) return;
@@ -234,9 +349,13 @@ void GeometryEditor::resizePoints(int count) {
     bool used = false;
     for (int row = 0; row < rods_->rowCount(); ++row)
       used |= endpoint(row,1)->currentIndex() >= count || endpoint(row,2)->currentIndex() >= count;
-    const auto nodes = mohr::document_nodes(document_);
-    for (int row = count; row < std::min(old, static_cast<int>(nodes.size())); ++row)
-      used |= nodes[row].support != 0 || nodes[row].fx != 0 || nodes[row].fy != 0 || nodes[row].mz != 0;
+    for (int row = count; row < old; ++row) {
+      const auto *support = qobject_cast<QComboBox*>(points_->cellWidget(row, PointSupport));
+      used |= (support && support->currentIndex() != 0)
+        || cell(points_,row,PointFx).toDouble() != 0
+        || cell(points_,row,PointFy).toDouble() != 0
+        || cell(points_,row,PointMz).toDouble() != 0;
+    }
     if (used) {
       message_->setText(tr("Сначала уберите стержни, опоры и нагрузки с удаляемых точек."));
       const QSignalBlocker block(pointCount_);
@@ -264,6 +383,10 @@ void GeometryEditor::resizePoints(int count) {
     put(points_,row,0,id);
     put(points_,row,1,QString::number(maxX));
     put(points_,row,2,"0");
+    auto *support = supportCell(points_, row, 0);
+    connect(support, &QComboBox::currentIndexChanged, this, [this] { refreshPreview(); });
+    for (int column : {PointNormal, PointFx, PointFy, PointMz})
+      put(points_,row,column,column == PointNormal ? "90" : "0");
   }
   updating_ = false;
   updateRodSelectors();
@@ -279,15 +402,30 @@ void GeometryEditor::resizeRods(int count) {
     rodCount_->setValue(old);
     return;
   }
+  if (count < old)
+    for (int row = 0; row < loads_->rowCount(); ++row) {
+      auto *combo = qobject_cast<QComboBox*>(loads_->cellWidget(row,0));
+      if (combo && combo->currentIndex() >= count) {
+        message_->setText(tr("Сначала удалите нагрузки с удаляемых стержней."));
+        const QSignalBlocker block(rodCount_);
+        rodCount_->setValue(old);
+        return;
+      }
+    }
   updating_ = true;
   rods_->setRowCount(count);
   generatedNames_.resize(count);
   for (int row = old; row < count; ++row) {
     generatedNames_[row] = true;
-    put(rods_,row,3,"0.5");
-    checkCell(rods_,row,4,false);
-    checkCell(rods_,row,5,false);
-    for (int column : {4, 5})
+    auto *type = typeCell(rods_, row, false);
+    connect(type, &QComboBox::currentIndexChanged, this, [this, row] { updateRodType(row); });
+    put(rods_,row,RodHeight,"0.5");
+    checkCell(rods_,row,RodHingeStart,false);
+    checkCell(rods_,row,RodHingeEnd,false);
+    checkCell(rods_,row,RodTemperature,false);
+    for (int column : {RodQx, RodQy, RodEa, RodEi, RodTUpper, RodTLower})
+      put(rods_,row,column,"0");
+    for (int column : {RodHingeStart, RodHingeEnd, RodTemperature})
       connect(qobject_cast<QCheckBox*>(rods_->cellWidget(row,column)), &QCheckBox::toggled,
               this, [this] { refreshPreview(); });
   }
@@ -318,6 +456,26 @@ void GeometryEditor::resizeRods(int count) {
     updateGeneratedName(row);
   }
   updating_ = false;
+  updateLoadSelectors();
+  message_->clear();
+  refreshPreview();
+}
+void GeometryEditor::resizeLoads(int count) {
+  if (updating_) return;
+  if (count > 0 && rods_->rowCount() == 0) {
+    message_->setText(tr("Сначала добавьте стержень."));
+    const QSignalBlocker block(loadCount_);
+    loadCount_->setValue(loads_->rowCount());
+    return;
+  }
+  const int old = loads_->rowCount();
+  updating_ = true;
+  loads_->setRowCount(count);
+  for (int row = old; row < count; ++row)
+    for (int column = 1; column < 5; ++column)
+      put(loads_, row, column, column == 1 ? "0.5" : "0");
+  updateLoadSelectors();
+  updating_ = false;
   message_->clear();
   refreshPreview();
 }
@@ -325,36 +483,76 @@ void GeometryEditor::refreshPreview() {
   QVector<QPointF> positions;
   QStringList names, rodNames;
   QVector<QPair<int,int>> edges;
+  QVector<mohr::NodeDto> previewNodes;
   QVector<mohr::RodDto> previewRods;
+  QVector<mohr::PointLoadDto> previewPointLoads;
+  QVector<bool> previewTies;
+  QVector<bool> hingeNodes(points_->rowCount(), false);
   for (int row = 0; row < points_->rowCount(); ++row) {
     double x = 0, y = 0;
     parseNumber(cell(points_,row,1),x);
     parseNumber(cell(points_,row,2),y);
     positions.append(QPointF(x,y));
     names.append(pointName(row));
+    mohr::NodeDto node{};
+    node.index = row;
+    const auto *support = qobject_cast<QComboBox*>(points_->cellWidget(row, PointSupport));
+    node.support = support ? support->currentIndex() : 0;
+    parseNumber(cell(points_,row,PointNormal),node.normal_deg);
+    parseNumber(cell(points_,row,PointFx),node.fx);
+    parseNumber(cell(points_,row,PointFy),node.fy);
+    parseNumber(cell(points_,row,PointMz),node.mz);
+    previewNodes.append(node);
   }
   for (int row = 0; row < rods_->rowCount(); ++row) {
     edges.append({endpoint(row,1)->currentIndex(), endpoint(row,2)->currentIndex()});
     rodNames.append(cell(rods_,row,0));
     mohr::RodDto item{};
-    item.hinge_start = qobject_cast<QCheckBox*>(rods_->cellWidget(row,4))->isChecked();
-    item.hinge_end = qobject_cast<QCheckBox*>(rods_->cellWidget(row,5))->isChecked();
+    item.hinge_start = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodHingeStart))->isChecked();
+    item.hinge_end = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodHingeEnd))->isChecked();
+    item.is_tie = rodType(row)->currentIndex() == 1;
+    item.has_temperature = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodTemperature))->isChecked();
+    parseNumber(cell(rods_,row,RodTUpper),item.t_upper);
+    parseNumber(cell(rods_,row,RodTLower),item.t_lower);
+    previewTies.append(item.is_tie);
+    parseNumber(cell(rods_,row,RodQx),item.qx);
+    parseNumber(cell(rods_,row,RodQy),item.qy);
+    if (item.hinge_start && edges.last().first >= 0 && edges.last().first < hingeNodes.size())
+      hingeNodes[edges.last().first] = true;
+    if (item.hinge_end && edges.last().second >= 0 && edges.last().second < hingeNodes.size())
+      hingeNodes[edges.last().second] = true;
     previewRods.append(item);
+  }
+  for (int row = 0; row < loads_->rowCount(); ++row) {
+    auto *combo = qobject_cast<QComboBox*>(loads_->cellWidget(row,0));
+    mohr::PointLoadDto item{};
+    item.rod = combo ? combo->currentIndex() : 0;
+    item.index = row;
+    parseNumber(cell(loads_,row,1),item.xi);
+    parseNumber(cell(loads_,row,2),item.fx);
+    parseNumber(cell(loads_,row,3),item.fy);
+    parseNumber(cell(loads_,row,4),item.mz);
+    previewPointLoads.append(item);
   }
   preview_->beginUpdate();
   preview_->setModel(positions,names,edges,rodNames);
-  preview_->setLoads({},previewRods);
+  preview_->setHingeNodes(hingeNodes);
+  preview_->setTieRods(previewTies);
+  preview_->setLoads(previewNodes,previewRods);
+  preview_->setPointLoads(previewPointLoads);
   preview_->endUpdate();
   preview_->resetView();
 }
 void GeometryEditor::accept() {
-  if (points_->rowCount() < originalPointCount_ || rods_->rowCount() < originalRodCount_) {
+  if (points_->rowCount() < originalPointCount_ || rods_->rowCount() < originalRodCount_
+      || loads_->rowCount() < originalLoadCount_) {
     if (QMessageBox::question(this, tr("Удалить строки"),
       tr("Удаляемые точки, стержни и связанные с ними расчётные данные будут удалены. Продолжить?"))
         != QMessageBox::Yes) return;
   }
   rust::Vec<mohr::GeometryNodeDto> nodes;
   rust::Vec<mohr::GeometryRodDto> rods;
+  rust::Vec<mohr::GeometryPointLoadDto> pointLoads;
   for (int row = 0; row < points_->rowCount(); ++row) {
     double x = 0, y = 0;
     if (!parseNumber(cell(points_,row,1),x) || !parseNumber(cell(points_,row,2),y)) {
@@ -363,11 +561,20 @@ void GeometryEditor::accept() {
     }
     mohr::GeometryNodeDto item;
     item.id = utf8(pointName(row)); item.x = x; item.y = y;
+    const auto *support = qobject_cast<QComboBox*>(points_->cellWidget(row, PointSupport));
+    item.support = support ? support->currentIndex() : 0;
+    if (!parseNumber(cell(points_,row,PointNormal),item.normal_deg) ||
+        !parseNumber(cell(points_,row,PointFx),item.fx) ||
+        !parseNumber(cell(points_,row,PointFy),item.fy) ||
+        !parseNumber(cell(points_,row,PointMz),item.mz)) {
+      message_->setText(tr("Точка, строка %1: параметры опоры и нагрузки должны быть конечными числами.").arg(row+1));
+      return;
+    }
     nodes.push_back(std::move(item));
   }
   for (int row = 0; row < rods_->rowCount(); ++row) {
     double h = 0;
-    if (!parseNumber(cell(rods_,row,3),h)) {
+    if (!parseNumber(cell(rods_,row,RodHeight),h)) {
       message_->setText(tr("Стержень, строка %1: h должно быть конечным числом.").arg(row+1));
       return;
     }
@@ -376,12 +583,37 @@ void GeometryEditor::accept() {
     item.start = endpoint(row,1)->currentIndex();
     item.end = endpoint(row,2)->currentIndex();
     item.h = h;
-    item.hinge_start = qobject_cast<QCheckBox*>(rods_->cellWidget(row,4))->isChecked();
-    item.hinge_end = qobject_cast<QCheckBox*>(rods_->cellWidget(row,5))->isChecked();
+    item.hinge_start = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodHingeStart))->isChecked();
+    item.hinge_end = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodHingeEnd))->isChecked();
+    item.is_tie = rodType(row)->currentIndex() == 1;
+    item.has_temperature = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodTemperature))->isChecked();
+    if (!parseNumber(cell(rods_,row,RodQx),item.qx) ||
+        !parseNumber(cell(rods_,row,RodQy),item.qy) ||
+        !parseNumber(cell(rods_,row,RodEa),item.ea) ||
+        !parseNumber(cell(rods_,row,RodEi),item.ei) ||
+        !parseNumber(cell(rods_,row,RodTUpper),item.t_upper) ||
+        !parseNumber(cell(rods_,row,RodTLower),item.t_lower)) {
+      message_->setText(tr("Стержень, строка %1: нагрузки, температуры и жёсткости должны быть конечными числами.").arg(row+1));
+      return;
+    }
     rods.push_back(std::move(item));
   }
+  for (int row = 0; row < loads_->rowCount(); ++row) {
+    auto *combo = qobject_cast<QComboBox*>(loads_->cellWidget(row,0));
+    mohr::GeometryPointLoadDto item;
+    item.rod = combo ? combo->currentIndex() : 0;
+    if (!parseNumber(cell(loads_,row,1),item.xi) ||
+        !parseNumber(cell(loads_,row,2),item.fx) ||
+        !parseNumber(cell(loads_,row,3),item.fy) ||
+        !parseNumber(cell(loads_,row,4),item.mz) || item.xi < 0 || item.xi > 1) {
+      message_->setText(tr("Нагрузка, строка %1: x/L должно быть от 0 до 1, силы и момент — конечными числами.").arg(row+1));
+      return;
+    }
+    pointLoads.push_back(std::move(item));
+  }
   try {
-    mohr::document_replace_geometry(document_, std::move(nodes), std::move(rods));
+    mohr::document_replace_geometry(document_, std::move(nodes), std::move(rods),
+                                    std::move(pointLoads));
     QDialog::accept();
   } catch (const std::exception &error) {
     message_->setText(QString::fromUtf8(error.what()));

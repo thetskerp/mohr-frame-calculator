@@ -125,26 +125,21 @@ void FloorSchemeView::setScheme(const QVector<mohr::NodeDto> &nodes,
     const qreal leftB = nodes[segments[b].first_node].x;
     return fromRight ? leftA > leftB : leftA < leftB;
   });
-  int maxStage = 0;
-  for (const auto &part : segments)
-    maxStage = std::max(maxStage, static_cast<int>(part.stage));
   label(scene_, 18, 3,
         reactionActual
           ? tr("Пунктир — условные связи; сплошные — реальные опоры. Реакции: по фактическому направлению.")
           : tr("Пунктир — условные связи; сплошные — реальные опоры. Реакции: +X вправо, +Y вверх."),
         foreground);
-  int previousStage = -1;
   for (int displayed = 0; displayed < order.size(); ++displayed) {
     const int index = order[displayed];
     const auto &part = segments[index];
     const auto &left = nodes[part.first_node], &right = nodes[part.last_node];
-    const qreal y = 170 + part.stage*270;
+    // У каждого участка собственный этаж, даже если два участка можно
+    // рассчитать на одном шаге передачи шарнирных сил.
+    const qreal y = 170 + displayed*270;
     const qreal x0 = screenX(left.x), x1 = screenX(right.x);
     const bool suspended = part.bending_rank == 0;
-    if (part.stage != previousStage) {
-      label(scene_, 20, y-145, tr("Этаж %1").arg(maxStage+1-part.stage), foreground);
-      previousStage = part.stage;
-    }
+    label(scene_, 20, y-145, tr("Этаж %1").arg(displayed+1), foreground);
     label(scene_, x0, y-112,
           tr("Участок %1: %2—%3")
             .arg(displayed+1).arg(asText(left.id), asText(right.id)), foreground);

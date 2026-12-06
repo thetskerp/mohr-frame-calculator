@@ -185,6 +185,10 @@ void FrameView::setHingeNodes(const QVector<bool> &hinges) {
   hingeNodes_ = hinges;
   if (!batching_) redraw();
 }
+void FrameView::setTieRods(const QVector<bool> &ties) {
+  tieRods_ = ties;
+  if (!batching_) redraw();
+}
 void FrameView::setDiagram(const QVector<mohr::CurvePointDto> &points, const QString &title,
                             const QColor &color, int decimals) {
   diagram_ = points; diagramTitle_ = title; diagramColor_ = color; decimals_ = decimals;
@@ -387,10 +391,21 @@ void FrameView::redraw() {
     const auto [a, b] = rods_[i];
     if (a < 0 || b < 0 || a >= nodes_.size() || b >= nodes_.size()) continue;
     const QPointF start = screenPoint(a), end = screenPoint(b);
-    auto *item = scene_.addLine(QLineF(start, end), memberPen);
+    const bool tie = i < tieRods_.size() && tieRods_[i];
+    QPen pen = tie ? QPen(colors_.secondary, 2.0, Qt::DashLine) : memberPen;
+    pen.setCosmetic(true);
+    auto *item = scene_.addLine(QLineF(start, end), pen);
     item->setFlag(QGraphicsItem::ItemIsSelectable);
     item->setData(0, true); item->setData(1, i);
     item->setZValue(3);
+    if (tie) {
+      const QPointF u = normalized(end-start);
+      for (const QPointF &joint : {start+u*10, end-u*10}) {
+        auto *ring = scene_.addEllipse(joint.x()-5, joint.y()-5, 10, 10,
+          QPen(colors_.secondary, 1.8), QBrush(colors_.canvas));
+        ring->setZValue(8);
+      }
+    }
     if (!diagramOnly_ && !showLocalAxes_)
       addLabel((start + end) / 2, rodNames_.value(i), colors_.secondary, QPointF(5, -27));
     if (showDimensions_) {

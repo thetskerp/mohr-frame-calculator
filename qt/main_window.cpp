@@ -461,7 +461,8 @@ void MainWindow::refresh() {
   }
   auto *rodsRoot = new QTreeWidgetItem(tree_, {tr("Стержни")});
   for (const auto &rod : rods) {
-    auto *item = new QTreeWidgetItem(rodsRoot, {qs(rod.id)});
+    auto *item = new QTreeWidgetItem(rodsRoot,
+      {qs(rod.id) + (rod.is_tie ? tr(" · затяжка") : QString())});
     item->setData(0, Qt::UserRole, true);
     item->setData(0, Qt::UserRole+1, static_cast<int>(rod.index));
   }
@@ -508,7 +509,9 @@ void MainWindow::refreshScene() {
   for (const auto &n : mohr::document_nodes(*document_)) loadedNodes.append(n);
   for (const auto &r : mohr::document_rods(*document_)) loadedRods.append(r);
   QVector<bool> hingeNodes(pts.size(), false);
+  QVector<bool> tieRods;
   for (const auto &rod : loadedRods) {
+    tieRods.append(rod.is_tie);
     if (rod.hinge_start && static_cast<int>(rod.start) < hingeNodes.size())
       hingeNodes[rod.start] = true;
     if (rod.hinge_end && static_cast<int>(rod.end) < hingeNodes.size())
@@ -543,6 +546,7 @@ void MainWindow::refreshScene() {
   for (auto *view : views_) {
     view->setModel(pts, names, rods, rodNames);
     view->setHingeNodes(hingeNodes);
+    view->setTieRods(tieRods);
     view->setLocalAxisDirections(localAxes);
   }
   QVector<bool> floorAxes;
@@ -716,6 +720,8 @@ void MainWindow::refreshInspector() {
       auto *id = new QLineEdit(qs(rod.id));
       auto *from = choice(pointNames(), static_cast<int>(rod.start));
       auto *to = choice(pointNames(), static_cast<int>(rod.end));
+      auto *kind = choice({tr("Рамный стержень"), tr("Затяжка (идеальная)")},
+                          rod.is_tie ? 1 : 0);
       auto *h = number(rod.h);
       auto *eiPreset = choice({tr("По умолчанию")}), *alphaPreset = choice({tr("По умолчанию")});
       eiPreset->setItemData(0, -1); alphaPreset->setItemData(0, -1);
@@ -736,6 +742,7 @@ void MainWindow::refreshInspector() {
       auto *tu = number(rod.t_upper), *tl = number(rod.t_lower);
       inspectorForm_->addRow(tr("Стержень"), id);
       inspectorForm_->addRow(tr("Начало"), from); inspectorForm_->addRow(tr("Конец"), to);
+      inspectorForm_->addRow(tr("Тип"), kind);
       inspectorForm_->addRow("h", h);
       inspectorForm_->addRow("EI", eiPreset); inspectorForm_->addRow("α", alphaPreset);
       inspectorForm_->addRow(tr("Шарнир"), hs); inspectorForm_->addRow(QString(), he);
@@ -745,19 +752,33 @@ void MainWindow::refreshInspector() {
       inspectorForm_->addRow(temp);
       inspectorForm_->addRow(tr("Верх/лево, °C"), tu);
       inspectorForm_->addRow(tr("Низ/право, °C"), tl);
+      auto updateKind = [kind,h,eiPreset,alphaPreset,hs,he,qx,qy,ea,ei,temp,tu,tl] {
+        const bool tie = kind->currentIndex() == 1;
+        for (auto *widget : {static_cast<QWidget*>(h), static_cast<QWidget*>(eiPreset),
+             static_cast<QWidget*>(alphaPreset), static_cast<QWidget*>(hs),
+             static_cast<QWidget*>(he), static_cast<QWidget*>(qx),
+             static_cast<QWidget*>(qy), static_cast<QWidget*>(ea),
+             static_cast<QWidget*>(ei), static_cast<QWidget*>(temp),
+             static_cast<QWidget*>(tu), static_cast<QWidget*>(tl)})
+          widget->setEnabled(!tie);
+      };
+      connect(kind, &QComboBox::currentIndexChanged, this, updateKind);
+      updateKind();
       auto *apply = new QPushButton(tr("Применить"));
       inspectorForm_->addRow(apply);
       connect(apply, &QPushButton::clicked, this,
-        [this,id,from,to,h,eiPreset,alphaPreset,hs,he,qx,qy,ea,ei,temp,tu,tl] {
+        [this,id,from,to,kind,h,eiPreset,alphaPreset,hs,he,qx,qy,ea,ei,temp,tu,tl] {
           try {
             auto draft = mohr::clone_document(*document_);
+            const bool tie = kind->currentIndex() == 1;
             mohr::document_set_rod(*draft, selectedIndex_, utf8(id->text()),
               from->currentIndex(), to->currentIndex(), h->value(),
-              hs->isChecked(), he->isChecked(),
+              !tie && hs->isChecked(), !tie && he->isChecked(), tie,
               eiPreset->currentData().toInt(), alphaPreset->currentData().toInt());
             mohr::document_set_fem_rod(*draft, selectedIndex_,
-                                        qx->value(), qy->value(), ea->value(), ei->value());
-            mohr::document_set_temperature(*draft, selectedIndex_, temp->isChecked(),
+                                        tie ? 0.0 : qx->value(), tie ? 0.0 : qy->value(),
+                                        tie ? 0.0 : ea->value(), tie ? 0.0 : ei->value());
+            mohr::document_set_temperature(*draft, selectedIndex_, !tie && temp->isChecked(),
                                             tu->value(), tl->value());
             document_ = std::move(draft);
             femSolved_ = false;
@@ -769,6 +790,10 @@ void MainWindow::refreshInspector() {
       connect(epure, &QPushButton::clicked, this, [this] { diagramEditor(); });
       auto *pointLoad = new QPushButton(tr("Добавить сосредоточенную нагрузку…"));
       inspectorForm_->addRow(pointLoad);
+      pointLoad->setEnabled(!rod.is_tie);
+      connect(kind, &QComboBox::currentIndexChanged, this, [kind,pointLoad] {
+        pointLoad->setEnabled(kind->currentIndex() == 0);
+      });
       connect(pointLoad, &QPushButton::clicked, this, [this] {
         QDialog d(this); d.setWindowTitle(tr("Нагрузка на стержне"));
         QFormLayout form(&d);
@@ -883,7 +908,7 @@ void MainWindow::exportWord(bool fem) {
 void MainWindow::updateTitle() {
   const QString path = qs(mohr::document_path(*document_));
   setWindowTitle((path.isEmpty() ? tr("Новая схема") : QFileInfo(path).fileName()) +
-                 " — Mohr Frame 0.9.4");
+                 " — Mohr Frame 0.9.5");
 }
 void MainWindow::restoreUiSettings() {
   QSettings s;

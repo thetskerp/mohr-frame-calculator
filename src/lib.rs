@@ -547,6 +547,9 @@ pub struct Rod {
     pub id: String,
     pub start_node: usize,
     pub end_node: usize,
+    /// Шарнирно присоединённая затяжка: передаёт только продольную силу.
+    #[serde(default)]
+    pub is_tie: bool,
     /// Разворот местных X и Y на 180° относительно автоматического направления.
     #[serde(default)]
     pub local_axis_inverted: bool,
@@ -602,6 +605,7 @@ impl Rod {
             id,
             start_node,
             end_node,
+            is_tie: false,
             local_axis_inverted: false,
             release_start_moment: false,
             release_end_moment: false,
@@ -819,7 +823,7 @@ impl StructuralModel {
     /// Узел внутреннего шарнира: один из двух примыкающих стержней
     /// не передаёт изгибающий момент.
     pub fn is_internal_hinge_node(&self, node: usize) -> bool {
-        self.rods.iter().any(|rod| {
+        self.rods.iter().filter(|rod| !rod.is_tie).any(|rod| {
             (rod.start_node == node && rod.release_start_moment)
                 || (rod.end_node == node && rod.release_end_moment)
         })
@@ -830,6 +834,7 @@ impl StructuralModel {
             let incident = self
                 .rods
                 .iter()
+                .filter(|rod| !rod.is_tie)
                 .filter(|rod| rod.start_node == index || rod.end_node == index)
                 .count();
             if !self.is_internal_hinge_node(index) {
@@ -838,6 +843,7 @@ impl StructuralModel {
             let releases = self
                 .rods
                 .iter()
+                .filter(|rod| !rod.is_tie)
                 .filter(|rod| {
                     (rod.start_node == index && rod.release_start_moment)
                         || (rod.end_node == index && rod.release_end_moment)
@@ -1020,6 +1026,18 @@ impl StructuralModel {
             }
             if rod.start_node == rod.end_node {
                 return Err(format!("стержень {} соединяет точку саму с собой", rod.id));
+            }
+            if rod.is_tie && (rod.release_start_moment || rod.release_end_moment) {
+                return Err(format!(
+                    "затяжка {} задаётся отдельным типом, без шарниров рамного стержня",
+                    rod.id
+                ));
+            }
+            if rod.is_tie && rod.temperature.is_some() {
+                return Err(format!(
+                    "затяжка {}: температурное воздействие пока не поддерживается",
+                    rod.id
+                ));
             }
             if self.rod_length(rod)? <= EPS {
                 return Err(format!("стержень {} имеет нулевую длину", rod.id));
@@ -2154,6 +2172,7 @@ mod tests {
                 id: "AB".into(),
                 start_node: 0,
                 end_node: 1,
+                is_tie: false,
                 local_axis_inverted: false,
                 release_start_moment: false,
                 release_end_moment: false,
@@ -2384,6 +2403,7 @@ mod tests {
                 id: "AB".into(),
                 start_node: 0,
                 end_node: 1,
+                is_tie: false,
                 local_axis_inverted: false,
                 release_start_moment: false,
                 release_end_moment: false,

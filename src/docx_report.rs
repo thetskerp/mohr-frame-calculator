@@ -113,7 +113,11 @@ pub fn build_fem_word_report(
                     (r.start_node, r.end_node)
                 };
                 vec![
-                    r.id.clone(),
+                    if r.is_tie {
+                        format!("{} (затяжка)", r.id)
+                    } else {
+                        r.id.clone()
+                    },
                     model.nodes[r.start_node].id.clone(),
                     model.nodes[r.end_node].id.clone(),
                     format!(
@@ -121,12 +125,12 @@ pub fn build_fem_word_report(
                         model.nodes[axis_start].id, model.nodes[axis_end].id
                     ),
                     format_number(model.rod_length(r).unwrap_or(0.0)),
-                    if r.release_start_moment {
+                    if r.is_tie || r.release_start_moment {
                         "шарнир".into()
                     } else {
                         "жёстко".into()
                     },
-                    if r.release_end_moment {
+                    if r.is_tie || r.release_end_moment {
                         "шарнир".into()
                     } else {
                         "жёстко".into()
@@ -970,7 +974,11 @@ fn build_document_xml(
         let length = model.rod_length(rod)?;
         let temperature = rod.temperature.unwrap_or_default();
         let mut row = vec![
-            rod.id.clone(),
+            if rod.is_tie {
+                format!("{} (затяжка)", rod.id)
+            } else {
+                rod.id.clone()
+            },
             format!("{start}–{end}; x: {axis_start}→{axis_end}"),
             format_number(length),
         ];
@@ -2268,6 +2276,7 @@ mod tests {
                 id: "AB".into(),
                 start_node: 0,
                 end_node: 1,
+                is_tie: false,
                 local_axis_inverted: false,
                 release_start_moment: false,
                 release_end_moment: false,

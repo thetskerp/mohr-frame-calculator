@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::view_state::CanvasViewState;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 10;
+pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 const PROJECT_FORMAT_ID: &str = "mohr-frame-project";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,7 +106,7 @@ fn save_project_with_paths(paths: &ProjectPaths, data: &ProjectData) -> Result<P
         format: PROJECT_FORMAT_ID.into(),
         schema_version: CURRENT_SCHEMA_VERSION,
         created_with: env!("CARGO_PKG_VERSION").into(),
-        minimum_reader: "0.9.3".into(),
+        minimum_reader: "0.9.5".into(),
         data: data.clone(),
     };
     let text = ron::ser::to_string_pretty(&file, ron::ser::PrettyConfig::default())
@@ -206,10 +206,10 @@ fn export_for_v050_with_paths(paths: &ProjectPaths, data: &ProjectData) -> Resul
         .model
         .rods
         .iter()
-        .any(|rod| rod.release_start_moment || rod.release_end_moment)
+        .any(|rod| rod.release_start_moment || rod.release_end_moment || rod.is_tie)
     {
         return Err(
-            "экспорт v0.5.0 не поддерживает внутренние шарниры; сохраните проект в текущем формате"
+            "экспорт v0.5.0 не поддерживает внутренние шарниры и затяжки; сохраните проект в текущем формате"
                 .into(),
         );
     }
@@ -525,6 +525,7 @@ mod tests {
                     id: "AB".into(),
                     start_node: 0,
                     end_node: 1,
+                    is_tie: false,
                     local_axis_inverted: false,
                     release_start_moment: false,
                     release_end_moment: false,
@@ -655,6 +656,40 @@ mod tests {
         let (restored, migrated) = deserialize_project_text(&text).unwrap();
         assert!(!migrated);
         assert_eq!(restored, data);
+    }
+
+    #[test]
+    fn current_format_preserves_ideal_tie_type() {
+        let mut data = sample_data();
+        data.model.rods[0].is_tie = true;
+        let file = ProjectFileV2 {
+            format: PROJECT_FORMAT_ID.into(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            created_with: "test".into(),
+            minimum_reader: "0.9.5".into(),
+            data,
+        };
+        let text = ron::ser::to_string(&file).unwrap();
+        let (restored, migrated) = deserialize_project_text(&text).unwrap();
+        assert!(!migrated);
+        assert!(restored.model.rods[0].is_tie);
+    }
+
+    #[test]
+    fn previous_schema_without_tie_field_loads_as_frame_member() {
+        let file = ProjectFileV2 {
+            format: PROJECT_FORMAT_ID.into(),
+            schema_version: 10,
+            created_with: "0.9.4".into(),
+            minimum_reader: "0.9.3".into(),
+            data: sample_data(),
+        };
+        let text = ron::ser::to_string(&file)
+            .unwrap()
+            .replace("is_tie:false,", "");
+        let (restored, migrated) = deserialize_project_text(&text).unwrap();
+        assert!(migrated);
+        assert!(!restored.model.rods[0].is_tie);
     }
 
     #[test]

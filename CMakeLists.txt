@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS version" FORCE)
 endif()
-project(MohrFrameQt VERSION 0.9.4 LANGUAGES CXX)
+project(MohrFrameQt VERSION 0.9.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,7 +25,13 @@ set(RUST_LIBRARY "${RUST_ROOT}/${CMAKE_STATIC_LIBRARY_PREFIX}mohr_frame${CMAKE_S
 if(WIN32)
   set(RUST_LIBRARY "${RUST_ROOT}/mohr_frame.lib")
 endif()
-set(MOHR_RUST_LIBRARY "${RUST_LIBRARY}" CACHE FILEPATH "Rust static library")
+if(MOHR_BUILD_RUST_CORE)
+  # The library path must follow RUST_PROFILE when an existing CMake build
+  # switches between debug and release. A stale cached path links old CXX ABI.
+  set(MOHR_RUST_LIBRARY "${RUST_LIBRARY}" CACHE FILEPATH "Rust static library" FORCE)
+else()
+  set(MOHR_RUST_LIBRARY "${RUST_LIBRARY}" CACHE FILEPATH "Rust static library")
+endif()
 
 if(MOHR_BUILD_RUST_CORE)
   add_custom_target(rust_core ALL

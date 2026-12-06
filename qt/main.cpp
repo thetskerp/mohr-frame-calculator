@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
   QApplication app(argc, argv);
   app.setApplicationName("Mohr Frame");
   app.setOrganizationName("Mohr Frame");
-  app.setApplicationVersion("0.9.4");
+  app.setApplicationVersion("0.9.5");
   QApplication::setStyle(QStyleFactory::create("Fusion"));
   app.setFont(QFont("Arial", 10));
   QFontDatabase::addApplicationFont(":/fonts/OpenGostTypeA-Regular.ttf");

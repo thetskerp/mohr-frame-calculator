@@ -45,6 +45,7 @@ pub mod ffi {
         end: u32,
         hinge_start: bool,
         hinge_end: bool,
+        is_tie: bool,
         local_axis_inverted: bool,
         local_axis_from_end: bool,
         h: f64,
@@ -64,6 +65,11 @@ pub mod ffi {
         id: String,
         x: f64,
         y: f64,
+        support: i32,
+        normal_deg: f64,
+        fx: f64,
+        fy: f64,
+        mz: f64,
     }
 
     #[derive(Clone)]
@@ -74,6 +80,23 @@ pub mod ffi {
         h: f64,
         hinge_start: bool,
         hinge_end: bool,
+        is_tie: bool,
+        qx: f64,
+        qy: f64,
+        ea: f64,
+        ei: f64,
+        has_temperature: bool,
+        t_upper: f64,
+        t_lower: f64,
+    }
+
+    #[derive(Clone)]
+    struct GeometryPointLoadDto {
+        rod: u32,
+        xi: f64,
+        fx: f64,
+        fy: f64,
+        mz: f64,
     }
 
     struct PropertyDto {
@@ -236,6 +259,7 @@ pub mod ffi {
             h: f64,
             hinge_start: bool,
             hinge_end: bool,
+            is_tie: bool,
             ei_preset: i32,
             alpha_preset: i32,
         ) -> Result<()>;
@@ -244,6 +268,7 @@ pub mod ffi {
             document: &mut Document,
             nodes: Vec<GeometryNodeDto>,
             rods: Vec<GeometryRodDto>,
+            point_loads: Vec<GeometryPointLoadDto>,
         ) -> Result<()>;
         fn document_set_target(document: &mut Document, index: u32) -> Result<()>;
         fn document_set_property(
@@ -451,6 +476,7 @@ fn document_rods(document: &Document) -> Vec<ffi::RodDto> {
                 end: rod.end_node as u32,
                 hinge_start: rod.release_start_moment,
                 hinge_end: rod.release_end_moment,
+                is_tie: rod.is_tie,
                 local_axis_inverted: rod.local_axis_inverted,
                 local_axis_from_end: document
                     .data
@@ -1025,17 +1051,11 @@ fn document_floor_details(document: &Document, from_right: bool) -> String {
                 }
             })
     });
-    let max_stage = floor
-        .segments
-        .iter()
-        .map(|segment| segment.stage)
-        .max()
-        .unwrap_or(0);
     for (displayed, index) in order.into_iter().enumerate() {
         let segment = &floor.segments[index];
         text.push_str(&format!(
             "\nЭтаж {}, участок {}: {}—{}, связи с основанием: ранг {}, изгибный ранг {}. {}\n",
-            max_stage + 1 - segment.stage,
+            displayed + 1,
             displayed + 1,
             model.nodes[segment.first_node].id,
             model.nodes[segment.last_node].id,
@@ -1333,9 +1353,20 @@ fn document_set_rod(
     h: f64,
     hinge_start: bool,
     hinge_end: bool,
+    is_tie: bool,
     ei_preset: i32,
     alpha_preset: i32,
 ) -> Result<(), String> {
+    if is_tie
+        && document
+            .data
+            .fem
+            .members
+            .get(index as usize)
+            .is_some_and(|member| !member.point_loads.is_empty())
+    {
+        return Err("Сначала удалите сосредоточенные нагрузки с затяжки".into());
+    }
     let old = document.data.model.clone();
     let mut rod = old
         .rods
@@ -1362,6 +1393,7 @@ fn document_set_rod(
     } else {
         hinge_end
     };
+    rod.is_tie = is_tie;
     rod.rigidity_preset_id = (ei_preset >= 0).then_some(ei_preset as u32);
     rod.thermal_preset_id = (alpha_preset >= 0).then_some(alpha_preset as u32);
     document.data.model.rods[index as usize] = rod;
@@ -1436,6 +1468,7 @@ fn document_replace_geometry(
     document: &mut Document,
     nodes: Vec<ffi::GeometryNodeDto>,
     rods: Vec<ffi::GeometryRodDto>,
+    point_loads: Vec<ffi::GeometryPointLoadDto>,
 ) -> Result<(), String> {
     if nodes.is_empty() && !rods.is_empty() {
         return Err("для стержней сначала задайте точки".into());
@@ -1449,6 +1482,63 @@ fn document_replace_geometry(
             "стержень в строке {} ссылается на отсутствующую точку",
             index + 1
         ));
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        support_from_code(node.support)?;
+        if ![node.normal_deg, node.fx, node.fy, node.mz]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            return Err(format!(
+                "точка в строке {}: некорректная опора или нагрузка",
+                index + 1
+            ));
+        }
+    }
+    for (index, rod) in rods.iter().enumerate() {
+        if ![rod.qx, rod.qy, rod.ea, rod.ei, rod.t_upper, rod.t_lower]
+            .iter()
+            .all(|value| value.is_finite())
+            || rod.ea < 0.0
+            || rod.ei < 0.0
+        {
+            return Err(format!(
+                "стержень в строке {}: некорректная нагрузка или жёсткость",
+                index + 1
+            ));
+        }
+        if rod.is_tie
+            && (rod.hinge_start
+                || rod.hinge_end
+                || rod.qx != 0.0
+                || rod.qy != 0.0
+                || rod.has_temperature)
+        {
+            return Err(format!(
+                "затяжка в строке {} передаёт только продольную силу",
+                index + 1
+            ));
+        }
+    }
+    for (index, load) in point_loads.iter().enumerate() {
+        if load.rod as usize >= rods.len()
+            || !load.xi.is_finite()
+            || !(0.0..=1.0).contains(&load.xi)
+            || ![load.fx, load.fy, load.mz]
+                .iter()
+                .all(|value| value.is_finite())
+        {
+            return Err(format!(
+                "сосредоточенная нагрузка в строке {} некорректна",
+                index + 1
+            ));
+        }
+        if rods[load.rod as usize].is_tie {
+            return Err(format!(
+                "сосредоточенная нагрузка в строке {} задана на затяжке",
+                index + 1
+            ));
+        }
     }
     let old = &document.data.model;
     if old.supports.iter().any(|item| item.node >= nodes.len()) {
@@ -1483,6 +1573,11 @@ fn document_replace_geometry(
             rod.section_height = item.h;
             rod.release_start_moment = item.hinge_start;
             rod.release_end_moment = item.hinge_end;
+            rod.is_tie = item.is_tie;
+            rod.temperature = item.has_temperature.then_some(TemperatureLoad {
+                upper_or_left: item.t_upper,
+                lower_or_right: item.t_lower,
+            });
             if index >= old.rods.len() {
                 rod.rigidity_preset_id = model.rigidity_presets.first().map(|value| value.id);
                 rod.thermal_preset_id = model.thermal_presets.first().map(|value| value.id);
@@ -1516,6 +1611,11 @@ fn document_replace_geometry(
                     mz: 0.0,
                 });
             item.id = node.id.clone();
+            item.support = support_from_code(nodes[index].support).unwrap();
+            item.normal_deg = nodes[index].normal_deg;
+            item.fx = nodes[index].fx;
+            item.fy = nodes[index].fy;
+            item.mz = nodes[index].mz;
             item
         })
         .collect();
@@ -1550,9 +1650,22 @@ fn document_replace_geometry(
             item.id = rod.id.clone();
             item.start_id = start.clone();
             item.end_id = end.clone();
-            item
+            item.qx = rods[index].qx;
+            item.qy = rods[index].qy;
+            item.ea = rods[index].ea;
+            item.ei = rods[index].ei;
+            item.point_loads.clear();
+            Ok(item)
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
+    for load in point_loads {
+        fem.members[load.rod as usize].point_loads.push(PointLoad {
+            xi: load.xi,
+            fx: load.fx,
+            fy: load.fy,
+            mz: load.mz,
+        });
+    }
     fem.target_node_id = model
         .nodes
         .get(model.target_node)
@@ -1707,6 +1820,16 @@ fn document_set_fem_rod(
     if ![qx, qy, ea, ei].iter().all(|value| value.is_finite()) || ea < 0.0 || ei < 0.0 {
         return Err("нагрузки должны быть конечными, жёсткости неотрицательными".into());
     }
+    if document
+        .data
+        .model
+        .rods
+        .get(index as usize)
+        .is_some_and(|rod| rod.is_tie)
+        && (qx.abs() > 1e-12 || qy.abs() > 1e-12)
+    {
+        return Err("Затяжка передаёт только продольную силу; нагрузку задайте в узлах".into());
+    }
     document.data.fem.reconcile(&document.data.model);
     let rod = document
         .data
@@ -1730,6 +1853,15 @@ fn document_add_point_load(
     fy: f64,
     mz: f64,
 ) -> Result<(), String> {
+    if document
+        .data
+        .model
+        .rods
+        .get(rod as usize)
+        .is_some_and(|member| member.is_tie)
+    {
+        return Err("На затяжке нельзя задать промежуточную нагрузку; задайте её в узле".into());
+    }
     if !(0.0..=1.0).contains(&xi) || ![fx, fy, mz].iter().all(|value| value.is_finite()) {
         return Err("положение должно быть от 0 до 1, нагрузки конечными".into());
     }
@@ -2224,7 +2356,20 @@ mod tests {
             mz: 0.0,
         });
         let before = document_manual_curve(&document, 0);
-        document_set_rod(&mut document, 0, "AB", 1, 0, 0.5, false, false, -1, -1).unwrap();
+        document_set_rod(
+            &mut document,
+            0,
+            "AB",
+            1,
+            0,
+            0.5,
+            false,
+            false,
+            false,
+            -1,
+            -1,
+        )
+        .unwrap();
         let after = document_manual_curve(&document, 0);
         assert_eq!(before[0].value, after[40].value);
         assert_eq!(before[20].value, after[20].value);
@@ -2240,9 +2385,35 @@ mod tests {
         document_add_node(&mut document, "C", 2.0, 0.0).unwrap();
         document_add_rod(&mut document, "AB", 0, 1).unwrap();
         document_add_rod(&mut document, "BC", 1, 2).unwrap();
-        document_set_rod(&mut document, 0, "AB", 0, 1, 0.5, false, true, -1, -1).unwrap();
+        document_set_rod(
+            &mut document,
+            0,
+            "AB",
+            0,
+            1,
+            0.5,
+            false,
+            true,
+            false,
+            -1,
+            -1,
+        )
+        .unwrap();
         assert!(document.data.model.is_internal_hinge_node(1));
-        document_set_rod(&mut document, 0, "AB", 1, 0, 0.5, false, true, -1, -1).unwrap();
+        document_set_rod(
+            &mut document,
+            0,
+            "AB",
+            1,
+            0,
+            0.5,
+            false,
+            true,
+            false,
+            -1,
+            -1,
+        )
+        .unwrap();
         assert!(document.data.model.rods[0].release_start_moment);
         assert!(!document.data.model.rods[0].release_end_moment);
         assert!(document.data.model.is_internal_hinge_node(1));
@@ -2397,6 +2568,11 @@ mod tests {
                 id: node.id,
                 x: node.x,
                 y: node.y,
+                support: node.support,
+                normal_deg: node.normal_deg,
+                fx: node.fx,
+                fy: node.fy,
+                mz: node.mz,
             })
             .collect::<Vec<_>>();
         let rods = document_rods(&document)
@@ -2408,24 +2584,66 @@ mod tests {
                 h: rod.h,
                 hinge_start: rod.hinge_start,
                 hinge_end: rod.hinge_end,
+                is_tie: rod.is_tie,
+                qx: rod.qx,
+                qy: rod.qy,
+                ea: rod.ea,
+                ei: rod.ei,
+                has_temperature: rod.has_temperature,
+                t_upper: rod.t_upper,
+                t_lower: rod.t_lower,
+            })
+            .collect::<Vec<_>>();
+        let loads = document_point_loads(&document)
+            .into_iter()
+            .map(|load| ffi::GeometryPointLoadDto {
+                rod: load.rod,
+                xi: load.xi,
+                fx: load.fx,
+                fy: load.fy,
+                mz: load.mz,
             })
             .collect::<Vec<_>>();
         nodes[1].x = nodes[0].x;
         nodes[1].y = nodes[0].y;
-        assert!(document_replace_geometry(&mut document, nodes.clone(), rods.clone()).is_err());
+        assert!(document_replace_geometry(
+            &mut document,
+            nodes.clone(),
+            rods.clone(),
+            loads.clone()
+        )
+        .is_err());
         assert_eq!(document.data, original);
         assert_eq!(document.revision, revision);
         nodes[1].id = "B2".into();
         nodes[1].x = 0.0;
         nodes[1].y = 2.0;
-        document_replace_geometry(&mut document, nodes, rods).unwrap();
+        nodes[0].fy = -7.0;
+        let mut rods = rods;
+        rods[0].qy = -2.0;
+        rods[0].has_temperature = true;
+        rods[0].t_upper = 18.0;
+        rods[0].t_lower = 9.0;
+        let mut loads = loads;
+        loads[0].fy = -4.0;
+        document_replace_geometry(&mut document, nodes, rods, loads).unwrap();
         assert_eq!(document.data.model.nodes[1].id, "B2");
         assert_eq!(
             document.data.model.rods[1].load_diagram,
             original.model.rods[1].load_diagram
         );
         assert_eq!(document.data.fem.nodes[0].fx, 12.0);
+        assert_eq!(document.data.fem.nodes[0].fy, -7.0);
+        assert_eq!(document.data.fem.members[0].qy, -2.0);
+        assert_eq!(
+            document.data.model.rods[0]
+                .temperature
+                .unwrap()
+                .upper_or_left,
+            18.0
+        );
         assert_eq!(document.data.fem.members[0].point_loads.len(), 1);
+        assert_eq!(document.data.fem.members[0].point_loads[0].fy, -4.0);
         assert_eq!(document.data.fem.members[0].end_id, "B2");
         assert!(document.data.fem.is_aligned(&document.data.model));
     }

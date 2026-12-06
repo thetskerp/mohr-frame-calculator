@@ -22,22 +22,29 @@ protected:
 private:
   void resizePoints(int count);
   void resizeRods(int count);
+  void resizeLoads(int count);
   void updateRodSelectors();
+  void updateLoadSelectors();
   void updateGeneratedName(int row);
+  void updateRodType(int row);
   void refreshPreview();
   QString pointName(int row) const;
   QString generatedRodName(int row) const;
   QComboBox *endpoint(int row, int column) const;
+  QComboBox *rodType(int row) const;
 
   mohr::Document &document_;
   QTableWidget *points_ = nullptr;
   QTableWidget *rods_ = nullptr;
+  QTableWidget *loads_ = nullptr;
   QSpinBox *pointCount_ = nullptr;
   QSpinBox *rodCount_ = nullptr;
+  QSpinBox *loadCount_ = nullptr;
   QLabel *message_ = nullptr;
   FrameView *preview_ = nullptr;
   QVector<bool> generatedNames_;
   int originalPointCount_ = 0;
   int originalRodCount_ = 0;
+  int originalLoadCount_ = 0;
   bool updating_ = false;
 };

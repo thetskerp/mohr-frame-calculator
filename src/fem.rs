@@ -386,7 +386,7 @@ impl FemResult {
                     *n = Diagram::default();
                 }
             }
-            if self.stiffness_mode == StiffnessMode::Numeric {
+            if self.stiffness_mode == StiffnessMode::Numeric && !rod.is_tie {
                 let ei = input.members[i].ei;
                 let id = if let Some(p) = updated.rigidity_presets.iter().find(|p| {
                     p.value.numeric
@@ -726,7 +726,15 @@ impl FemProject {
                 }
             }
         }
-        let numeric = self.members.iter().all(|m| m.ea > 0.0 && m.ei > 0.0);
+        if model.rods.iter().filter(|rod| rod.is_tie).count() > 1 {
+            return Err("Пока поддерживается одна затяжка".into());
+        }
+        let numeric = model
+            .rods
+            .iter()
+            .zip(&self.members)
+            .filter(|(rod, _)| !rod.is_tie)
+            .all(|(_, member)| member.ea > 0.0 && member.ei > 0.0);
         let stiffness_mode = if numeric {
             StiffnessMode::Numeric
         } else {
@@ -736,18 +744,23 @@ impl FemProject {
         // Единичные значения нужны только для решения внутренней СЛАУ МКЭ.
         let mut normalized = self.clone();
         if !numeric {
-            for member in &mut normalized.members {
-                member.ea = 1.0;
-                member.ei = 1.0;
+            for (rod, member) in model.rods.iter().zip(&mut normalized.members) {
+                if !rod.is_tie {
+                    member.ea = 1.0;
+                    member.ei = 1.0;
+                }
             }
         }
-        let prepared = Prepared::new(model, &normalized)?;
+        let mut active_ties = model.rods.iter().map(|rod| rod.is_tie).collect::<Vec<_>>();
+        let mut prepared = Prepared::new(model, &normalized, &active_ties)?;
         let releases = model
             .rods
             .iter()
+            .filter(|rod| !rod.is_tie)
             .map(|rod| rod.release_start_moment as isize + rod.release_end_moment as isize)
             .sum::<isize>();
-        let redundancy = prepared.constraints.len() as isize + 3 * model.rods.len() as isize
+        let frame_rods = model.rods.iter().filter(|rod| !rod.is_tie).count();
+        let redundancy = prepared.constraints.len() as isize + 3 * frame_rods as isize
             - 3 * model.nodes.len() as isize
             - releases;
         if !numeric && redundancy < 0 {
@@ -755,11 +768,20 @@ impl FemProject {
                 "рама имеет недостаточно связей для статически определимого расчёта".into(),
             );
         }
-        let mut actual = prepared.solve_case(self, None)?;
         if !numeric && redundancy > 0 {
             return Err(format!(
-                "рама статически неопределима (лишних связей/контуров: {redundancy}); для её эпюр задайте численные EA и EI всех стержней"
+                "рама статически неопределима (лишних связей/контуров: {redundancy}); для её эпюр задайте численные EA и EI рамных стержней"
             ));
+        }
+        let mut actual = prepared.solve_case(self, None)?;
+        // Затяжка воспринимает растяжение. При сжатии она выключается, и
+        // грузовая и единичные системы решаются для одной и той же схемы.
+        for (index, rod) in model.rods.iter().enumerate() {
+            if rod.is_tie && actual.members[index].at(0.0).n < -1e-9 {
+                active_ties[index] = false;
+                prepared = Prepared::new(model, &normalized, &active_ties)?;
+                actual = prepared.solve_case(self, None)?;
+            }
         }
         let target = model
             .nodes
@@ -825,6 +847,24 @@ fn validate_geometry(model: &StructuralModel) -> Result<(), String> {
         if (b.x - a.x).hypot(b.y - a.y) <= 1e-10 {
             return Err(format!("стержень {} имеет нулевую длину", rod.id));
         }
+        if rod.is_tie {
+            if rod.release_start_moment || rod.release_end_moment {
+                return Err(format!(
+                    "затяжка {} задаётся отдельным типом без шарниров рамного стержня",
+                    rod.id
+                ));
+            }
+            for node in [rod.start_node, rod.end_node] {
+                if !model.rods.iter().any(|other| {
+                    !other.is_tie && (other.start_node == node || other.end_node == node)
+                }) {
+                    return Err(format!(
+                        "затяжка {} должна крепиться к стержням рамы",
+                        rod.id
+                    ));
+                }
+            }
+        }
     }
     model.validate_unique_geometry()?;
     model.validate_hinges()
@@ -839,12 +879,14 @@ struct Element {
     k_local: [[f64; 6]; 6],
     release_start_moment: bool,
     release_end_moment: bool,
+    is_tie: bool,
 }
 struct Prepared {
     n: usize,
     k: Vec<f64>,
     elements: Vec<Element>,
     constraints: Vec<Vec<f64>>,
+    tie_constraints: Vec<(usize, usize)>,
 }
 
 fn rotation(local: usize, global: usize, c: f64, s: f64) -> f64 {
@@ -947,17 +989,30 @@ fn solve_linear(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Result<Vec<f64>, 
 }
 
 impl Prepared {
-    fn new(model: &StructuralModel, input: &FemProject) -> Result<Self, String> {
+    fn new(
+        model: &StructuralModel,
+        input: &FemProject,
+        active_ties: &[bool],
+    ) -> Result<Self, String> {
         let n = model.nodes.len() * 3;
         let mut k = vec![0.0; n * n];
         let mut elements = Vec::new();
         for (rod, member) in model.rods.iter().zip(&input.members) {
-            for (name, value) in [("EA", member.ea), ("EI", member.ei)] {
-                if !value.is_finite() || value <= 0.0 {
-                    return Err(format!(
-                        "стержень {}: задайте положительное числовое {name}",
-                        rod.id
-                    ));
+            if rod.is_tie {
+                if member.qx.abs() > 1e-12
+                    || member.qy.abs() > 1e-12
+                    || !member.point_loads.is_empty()
+                {
+                    return Err(format!("затяжка {}: нагрузку задавайте в её узлах", rod.id));
+                }
+            } else {
+                for (name, value) in [("EA", member.ea), ("EI", member.ei)] {
+                    if !value.is_finite() || value <= 0.0 {
+                        return Err(format!(
+                            "стержень {}: задайте положительное числовое {name}",
+                            rod.id
+                        ));
+                    }
                 }
             }
             let a = model.nodes[rod.start_node].position;
@@ -968,13 +1023,21 @@ impl Prepared {
             }
             let c = (b.x - a.x) / length;
             let s = (b.y - a.y) / length;
-            let k_full = local_stiffness(member.ea, member.ei, length);
-            let (kl, _) = condense_moment_releases(
-                k_full,
-                [0.0; 6],
-                rod.release_start_moment,
-                rod.release_end_moment,
-            );
+            let k_full = if rod.is_tie {
+                [[0.0; 6]; 6]
+            } else {
+                local_stiffness(member.ea, member.ei, length)
+            };
+            let (kl, _) = if rod.is_tie {
+                (k_full, [0.0; 6])
+            } else {
+                condense_moment_releases(
+                    k_full,
+                    [0.0; 6],
+                    rod.release_start_moment,
+                    rod.release_end_moment,
+                )
+            };
             let dofs = [
                 rod.start_node * 3,
                 rod.start_node * 3 + 1,
@@ -1003,6 +1066,7 @@ impl Prepared {
                 k_local: kl,
                 release_start_moment: rod.release_start_moment,
                 release_end_moment: rod.release_end_moment,
+                is_tie: rod.is_tie,
             });
         }
         let mut constraints = Vec::new();
@@ -1039,11 +1103,25 @@ impl Prepared {
         if constraints.is_empty() {
             return Err("Рама не закреплена: отсутствуют опорные связи".into());
         }
+        let mut tie_constraints = Vec::new();
+        for (index, element) in elements.iter().enumerate() {
+            if !element.is_tie || !active_ties.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            let mut row = vec![0.0; n];
+            row[element.dofs[0]] = -element.c;
+            row[element.dofs[1]] = -element.s;
+            row[element.dofs[3]] = element.c;
+            row[element.dofs[4]] = element.s;
+            tie_constraints.push((index, constraints.len()));
+            constraints.push(row);
+        }
         Ok(Self {
             n,
             k,
             elements,
             constraints,
+            tie_constraints,
         })
     }
 
@@ -1067,6 +1145,10 @@ impl Prepared {
         }
         let mut local_loads = Vec::new();
         for (element, member) in self.elements.iter().zip(&input.members) {
+            if element.is_tie {
+                local_loads.push(([0.0; 6], 0.0, 0.0, Vec::new()));
+                continue;
+            }
             let mut fe = [0.0; 6];
             let mut points = Vec::new();
             let (qx, qy) = if unit.is_some() {
@@ -1176,11 +1258,21 @@ impl Prepared {
             solved[i] /= scales[i];
         }
         let d = &solved[..self.n];
+        let mut tie_forces = vec![0.0; self.elements.len()];
+        let mut tie_nodal = vec![0.0; self.n];
+        for &(rod, constraint) in &self.tie_constraints {
+            let force = solved[self.n + constraint];
+            tie_forces[rod] = force;
+            for (i, coefficient) in self.constraints[constraint].iter().enumerate() {
+                tie_nodal[i] += coefficient * force;
+            }
+        }
         let reactions = (0..self.n)
             .map(|i| {
                 (0..self.n)
                     .map(|j| self.k[i * self.n + j] * d[j])
                     .sum::<f64>()
+                    + tie_nodal[i]
                     - f[i]
             })
             .collect::<Vec<_>>();
@@ -1190,7 +1282,18 @@ impl Prepared {
             .elements
             .iter()
             .zip(local_loads)
-            .map(|(e, (fe, qx, qy, points))| {
+            .enumerate()
+            .map(|(index, (e, (fe, qx, qy, points)))| {
+                if e.is_tie {
+                    let force = tie_forces[index];
+                    return MemberResult {
+                        length: e.length,
+                        end_forces: [-force, 0.0, 0.0, force, 0.0, 0.0],
+                        qx_local: 0.0,
+                        qy_local: 0.0,
+                        point_loads_local: Vec::new(),
+                    };
+                }
                 let mut dl = [0.0; 6];
                 for (i, value) in dl.iter_mut().enumerate() {
                     for j in 0..6 {
@@ -1244,6 +1347,60 @@ mod tests {
         input.members[0].ea = 1000.0;
         input.members[0].ei = 10.0;
         (model, input)
+    }
+
+    #[test]
+    fn ideal_tie_carries_tension_only_without_bending_or_false_support_reactions() {
+        let positions = [
+            (0.0, 0.0),
+            (0.0, 1.5),
+            (0.0, 3.0),
+            (4.0, 3.0),
+            (4.0, 1.5),
+            (4.0, 0.0),
+        ];
+        let names = ["A", "D", "B", "C", "E", "F"];
+        let mut model = StructuralModel {
+            nodes: positions
+                .iter()
+                .zip(names)
+                .map(|(&(x, y), id)| Node {
+                    id: id.into(),
+                    position: Point { x, y },
+                })
+                .collect(),
+            rods: [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (1, 4)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (a, b))| Rod::blank(format!("R{i}"), a, b))
+                .collect(),
+            target_node: 2,
+            ..Default::default()
+        };
+        model.rods[5].is_tie = true;
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.nodes[0].support = SupportKind::Pin;
+        input.nodes[5].support = SupportKind::Roller;
+        for member in &mut input.members[..5] {
+            member.ea = 1000.0;
+            member.ei = 100.0;
+        }
+        input.nodes[1].fx = -10.0;
+        input.nodes[4].fx = 10.0;
+        let tension = input.solve(&model).unwrap();
+        let tie = &tension.actual.members[5];
+        assert!(tie.at(2.0).n > 0.0);
+        near(tie.at(2.0).q, 0.0);
+        near(tie.at(2.0).m, 0.0);
+        near(tension.actual.reactions[1][0], 0.0);
+        near(tension.actual.reactions[4][0], 0.0);
+        tension.apply_to_model(&model, &input).unwrap();
+
+        input.nodes[1].fx = 10.0;
+        input.nodes[4].fx = -10.0;
+        let slack = input.solve(&model).unwrap();
+        near(slack.actual.members[5].at(2.0).n, 0.0);
     }
 
     #[test]

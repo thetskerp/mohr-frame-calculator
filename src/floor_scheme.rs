@@ -139,6 +139,9 @@ impl FloorScheme {
         if model.rods.is_empty() {
             return Err("Для поэтажного расчёта задайте балку".into());
         }
+        if model.rods.iter().any(|rod| rod.is_tie) {
+            return Err("Поэтажный расчёт предназначен для балки без затяжки; раму с затяжкой рассчитывайте отдельно".into());
+        }
         if model
             .nodes
             .iter()
