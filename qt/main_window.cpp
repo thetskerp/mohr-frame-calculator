@@ -177,6 +177,7 @@ void MainWindow::setupUi() {
   addAction(editMenu, tr("Смещения опор…"), [this] { motionEditor(); });
   auto *computeMenu = menuBar()->addMenu(tr("Расчёт"));
   addAction(computeMenu, tr("Рассчитать МКЭ"), [this] { solveFem(); });
+  addAction(computeMenu, tr("Построить поэтажную схему"), [this] { solveFloor(); });
   addAction(computeMenu, tr("Передать эпюры и реакции в метод Мора"), [this] { transferFem(); });
   addAction(computeMenu, tr("Обновить перемещения"), [this] { refreshResults(); });
   auto *viewMenu = menuBar()->addMenu(tr("Вид"));
@@ -192,13 +193,15 @@ void MainWindow::setupUi() {
 
   tabs_ = new QTabWidget;
   setCentralWidget(tabs_);
-  for (int i = 0; i < 8; ++i) views_[i] = new FrameView;
+  for (int i = 0; i < 9; ++i) views_[i] = new FrameView;
   for (int i : {0, 1, 6}) views_[i]->setShowDimensions(true);
   views_[4]->setDiagramOnly(true);
   views_[5]->setDiagramOnly(true);
+  views_[8]->setDiagramOnly(true);
   views_[4]->setUseLocalAxesForDiagram(true);
   for (int i : {1, 2, 5}) views_[i]->setUseLocalAxesForDiagram(true);
   views_[7]->setShowLocalAxes(true);
+  views_[8]->setUseLocalAxesForDiagram(true);
   const QStringList tabNames = {tr("Схема и эпюры"), tr("Силовое перемещение"),
     tr("Температурное перемещение"), tr("Кинематическое перемещение"), tr("Расчёт рамы МКЭ")};
   for (int i = 0; i < 5; ++i) {
@@ -297,6 +300,51 @@ void MainWindow::setupUi() {
       axesLayout->addWidget(views_[7], 1);
       manualSceneTabs_->addTab(axesPage, tr("Местные оси"));
       manualSceneTabs_->addTab(diagramPage, tr("Эпюры"));
+      auto *floorPage = new QWidget;
+      auto *floorLayout = new QVBoxLayout(floorPage);
+      floorLayout->setContentsMargins(0, 4, 0, 0);
+      auto *floorControls = new QHBoxLayout;
+      auto *floorSolve = new QPushButton(tr("Построить и рассчитать"));
+      floorControls->addWidget(floorSolve);
+      connect(floorSolve, &QPushButton::clicked, this, [this] { solveFloor(); });
+      floorControls->addWidget(new QLabel(tr("Нумерация участков:")));
+      auto *floorSide = choice({tr("Справа налево"), tr("Слева направо")});
+      floorSideChoice_ = floorSide;
+      floorControls->addWidget(floorSide);
+      connect(floorSide, &QComboBox::currentIndexChanged, this, [this](int index) {
+        floorFromRight_ = index == 0; refreshScene(); refreshResults();
+      });
+      floorControls->addWidget(new QLabel(tr("Горизонтальная связь подвешенного участка:")));
+      auto *floorPin = choice({tr("На правом конце"), tr("На левом конце")});
+      floorPinChoice_ = floorPin;
+      floorControls->addWidget(floorPin);
+      connect(floorPin, &QComboBox::currentIndexChanged, this, [this](int index) {
+        floorPinOnRight_ = index == 0; refreshScene();
+      });
+      floorControls->addStretch();
+      floorLayout->addLayout(floorControls);
+      floorTabs_ = new QTabWidget;
+      floorSchemeView_ = new FloorSchemeView;
+      floorTabs_->addTab(floorSchemeView_, tr("Участки и передача сил"));
+      auto *floorDiagramPage = new QWidget;
+      auto *floorDiagramLayout = new QVBoxLayout(floorDiagramPage);
+      floorDiagramLayout->setContentsMargins(0, 4, 0, 0);
+      auto *diagramControls = new QHBoxLayout;
+      diagramControls->addWidget(new QLabel(tr("Эпюра:")));
+      auto *floorDiagram = choice({tr("Изгибающий момент M"), tr("Поперечная сила Q")});
+      diagramControls->addWidget(floorDiagram);
+      diagramControls->addStretch();
+      floorDiagramLayout->addLayout(diagramControls);
+      floorDiagramLayout->addWidget(views_[8], 1);
+      floorTabs_->addTab(floorDiagramPage, tr("Эпюры M / Q"));
+      connect(floorDiagram, &QComboBox::currentIndexChanged, this, [this](int index) {
+        diagramHeights_[800 + floorField_] = views_[8]->diagramHeight();
+        floorField_ = index; refreshScene();
+        views_[8]->setDiagramHeight(diagramHeights_.value(800 + floorField_, 1.0));
+      });
+      floorLayout->addWidget(floorTabs_, 1);
+      manualSceneTabs_->addTab(floorPage, tr("Поэтажная схема"));
+      connect(manualSceneTabs_, &QTabWidget::currentChanged, this, [this] { refreshResults(); });
       connect(axisRodChoice_, &QComboBox::currentIndexChanged, this, [this](int index) {
         if (index >= 0) selectObject(true, index);
       });
@@ -445,7 +493,7 @@ void MainWindow::refreshScene() {
   const auto names = pointNames();
   const auto rods = edges();
   const auto rodNames = edgeNames();
-  QVector<mohr::CurvePointDto> manualCurves[3], femCurve;
+  QVector<mohr::CurvePointDto> manualCurves[3], femCurve, floorCurve;
   for (int i = 0; i < 3; ++i)
     if (manualFields_[i] >= 0)
       for (const auto &point : mohr::document_manual_curve(*document_, manualFields_[i]))
@@ -453,10 +501,19 @@ void MainWindow::refreshScene() {
   if (femSolved_)
     for (const auto &point : mohr::document_fem_curve(*document_, femCase_, femField_))
       femCurve.append(point);
+  for (const auto &point : mohr::document_floor_curve(*document_, floorField_))
+    floorCurve.append(point);
   QVector<mohr::NodeDto> loadedNodes;
   QVector<mohr::RodDto> loadedRods;
   for (const auto &n : mohr::document_nodes(*document_)) loadedNodes.append(n);
   for (const auto &r : mohr::document_rods(*document_)) loadedRods.append(r);
+  QVector<bool> hingeNodes(pts.size(), false);
+  for (const auto &rod : loadedRods) {
+    if (rod.hinge_start && static_cast<int>(rod.start) < hingeNodes.size())
+      hingeNodes[rod.start] = true;
+    if (rod.hinge_end && static_cast<int>(rod.end) < hingeNodes.size())
+      hingeNodes[rod.end] = true;
+  }
   QVector<bool> localAxes;
   for (const auto &r : loadedRods) localAxes.append(r.local_axis_from_end);
   QVector<mohr::PointLoadDto> pointLoads;
@@ -485,21 +542,28 @@ void MainWindow::refreshScene() {
   for (auto *view : views_) view->beginUpdate();
   for (auto *view : views_) {
     view->setModel(pts, names, rods, rodNames);
+    view->setHingeNodes(hingeNodes);
     view->setLocalAxisDirections(localAxes);
   }
+  QVector<bool> floorAxes;
+  for (const auto &rod : loadedRods)
+    floorAxes.append(loadedNodes[rod.start].x > loadedNodes[rod.end].x);
+  views_[8]->setLocalAxisDirections(floorAxes);
   const QVector<mohr::CurvePointDto> noCurve;
   const QStringList manualDiagramNames = {
     "M", "N", "Q", "mₓ", "mᵧ", "mφ", "nₓ", "nᵧ", "nφ"};
   const QStringList femDiagramNames = {"M", "N", "Q"};
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < 9; ++i) {
     const auto &curve = i == 4 ? femCurve : i == 5 ? manualCurves[0]
-      : i == 1 || i == 2 ? manualCurves[i] : noCurve;
+      : i == 8 ? floorCurve : i == 1 || i == 2 ? manualCurves[i] : noCurve;
     const int manualField = i == 5 ? manualFields_[0]
       : i == 1 || i == 2 ? manualFields_[i] : -1;
     views_[i]->setDiagramPositiveAlongLocalY(
-      i == 4 ? femField_ == 1 || femField_ == 2
+      i == 8 ? floorField_ == 1
+      : i == 4 ? femField_ == 1 || femField_ == 2
              : manualField == 1 || manualField == 2 || manualField >= 6);
-    const QString diagramName = i == 4 ? femDiagramNames.value(femField_)
+    const QString diagramName = i == 8 ? (floorField_ == 0 ? "M" : "Q")
+      : i == 4 ? femDiagramNames.value(femField_)
                                        : manualDiagramNames.value(manualField);
     views_[i]->setDiagram(curve, diagramName,
                           colors_.diagrams, displayDecimals_);
@@ -507,6 +571,8 @@ void MainWindow::refreshScene() {
       try {
         if (i == 4 && femSolved_)
           return mohr::document_fem_ordinate(*document_, femCase_, femField_, rod, t);
+        if (i == 8)
+          return mohr::document_floor_ordinate(*document_, floorField_, rod, t);
         const int field = i == 5 ? manualFields_[0]
           : i == 1 || i == 2 ? manualFields_[i] : -1;
         if (field >= 0)
@@ -533,6 +599,16 @@ void MainWindow::refreshScene() {
   views_[3]->setMotions(motions);
   views_[6]->setPointLoads(femCase_ == 0 ? pointLoads : QVector<mohr::PointLoadDto>());
   views_[6]->setReactions(reactions, reactionActual_, displayDecimals_);
+  QVector<mohr::FloorSegmentDto> floorSegments;
+  QVector<mohr::FloorHingeDto> floorHinges;
+  QVector<mohr::ReactionDto> floorReactions;
+  for (const auto &part : mohr::document_floor_segments(*document_)) floorSegments.append(part);
+  for (const auto &hinge : mohr::document_floor_hinges(*document_)) floorHinges.append(hinge);
+  for (const auto &reaction : mohr::document_floor_reactions(*document_)) floorReactions.append(reaction);
+  floorSchemeView_->setScheme(loadedNodes, loadedRods, pointLoads, floorSegments, floorHinges,
+                              floorReactions, floorFromRight_, floorPinOnRight_,
+                              reactionActual_, displayDecimals_, colors_.canvas, colors_.frame,
+                              colors_.supports, colors_.loads, colors_.reactions);
   for (auto *view : views_) view->endUpdate();
   lastSceneMs_ = timer.nsecsElapsed() / 1.0e6;
 }
@@ -540,6 +616,10 @@ void MainWindow::refreshResults() {
   const int tab = tabs_->currentIndex();
   if (tab == 4) {
     resultText_->setPlainText(qs(mohr::document_fem_details(*document_)));
+    return;
+  }
+  if (tab == 0 && manualSceneTabs_->currentIndex() == 3) {
+    resultText_->setPlainText(qs(mohr::document_floor_details(*document_, floorFromRight_)));
     return;
   }
   const auto settings = mohr::document_settings(*document_);
@@ -803,7 +883,7 @@ void MainWindow::exportWord(bool fem) {
 void MainWindow::updateTitle() {
   const QString path = qs(mohr::document_path(*document_));
   setWindowTitle((path.isEmpty() ? tr("Новая схема") : QFileInfo(path).fileName()) +
-                 " — Mohr Frame 0.9.3");
+                 " — Mohr Frame 0.9.4");
 }
 void MainWindow::restoreUiSettings() {
   QSettings s;
@@ -834,11 +914,15 @@ void MainWindow::restoreUiSettings() {
   for (auto it = heights.begin(); it != heights.end(); ++it)
     diagramHeights_.insert(it.key().toInt(), it.value().toDouble());
   manualSceneTabs_->setCurrentIndex(s.value("canvas/manualTabV2", 0).toInt());
+  floorTabs_->setCurrentIndex(s.value("canvas/floorTab", 0).toInt());
+  floorSideChoice_->setCurrentIndex(s.value("canvas/floorFromRight", true).toBool() ? 0 : 1);
+  floorPinChoice_->setCurrentIndex(s.value("canvas/floorPinOnRight", true).toBool() ? 0 : 1);
   femSceneTabs_->setCurrentIndex(s.value("canvas/femTab", 0).toInt());
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < 9; ++i) {
     const QString zoomKey = QString("canvas/%1/zoom").arg(i);
     if (s.contains(zoomKey)) views_[i]->setZoom(s.value(zoomKey).toDouble());
-    const int key = i == 4 ? 400 + femCase_*10 + femField_
+    const int key = i == 8 ? 800 + floorField_
+      : i == 4 ? 400 + femCase_*10 + femField_
       : i == 5 ? 500 + manualFields_[0]
       : i*100 + (i == 1 || i == 2 ? manualFields_[i] : 0);
     views_[i]->setDiagramHeight(diagramHeights_.value(key, 1.0));
@@ -872,9 +956,13 @@ void MainWindow::saveUiSettings() {
   for (auto it = diagramHeights_.begin(); it != diagramHeights_.end(); ++it)
     heights.insert(QString::number(it.key()), it.value());
   s.setValue("canvas/manualTabV2", manualSceneTabs_->currentIndex());
+  s.setValue("canvas/floorTab", floorTabs_->currentIndex());
+  s.setValue("canvas/floorFromRight", floorFromRight_);
+  s.setValue("canvas/floorPinOnRight", floorPinOnRight_);
   s.setValue("canvas/femTab", femSceneTabs_->currentIndex());
-  for (int i = 0; i < 8; ++i) {
-    const int key = i == 4 ? 400 + femCase_*10 + femField_
+  for (int i = 0; i < 9; ++i) {
+    const int key = i == 8 ? 800 + floorField_
+      : i == 4 ? 400 + femCase_*10 + femField_
       : i == 5 ? 500 + manualFields_[0]
       : i*100 + (i == 1 || i == 2 ? manualFields_[i] : 0);
     heights.insert(QString::number(key), views_[i]->diagramHeight());
@@ -1372,6 +1460,18 @@ void MainWindow::solveFem() {
     worker_ = nullptr; worker->deleteLater();
   });
   worker->start();
+}
+void MainWindow::solveFloor() {
+  try {
+    mohr::document_solve_floor(*document_);
+    refreshScene();
+    tabs_->setCurrentIndex(0);
+    manualSceneTabs_->setCurrentIndex(3);
+    refreshResults();
+    statusBar()->showMessage(tr("Поэтажная схема рассчитана"), 10000);
+  } catch (const std::exception &e) {
+    showError(QString::fromUtf8(e.what()));
+  }
 }
 void MainWindow::transferFem() {
   if (!femSolved_) { showError(tr("Сначала выполните расчёт МКЭ")); return; }

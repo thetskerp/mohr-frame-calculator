@@ -53,6 +53,38 @@ private:
   QRectF bounds_;
 };
 
+// Имя узла остаётся привязанным к геометрической точке. Только отступ текста
+// измеряется в пикселях, поэтому при изменении масштаба подпись не «плавает».
+class DiagramNodeNameItem final : public QGraphicsItem {
+public:
+  DiagramNodeNameItem(const QPointF &point, QString text, const QColor &color)
+      : text_(std::move(text)), color_(color) {
+    setPos(point);
+    setFlag(ItemIgnoresTransformations);
+    setAcceptedMouseButtons(Qt::NoButton);
+    setZValue(31);
+  }
+  qreal textWidth() const { return QFontMetricsF(font_).horizontalAdvance(text_); }
+  qreal textHeight() const { return QFontMetricsF(font_).height(); }
+  void setOffset(const QPointF &offset) {
+    prepareGeometryChange();
+    offset_ = offset;
+  }
+  QRectF boundingRect() const override {
+    return QRectF(offset_, QSizeF(textWidth(), textHeight())).adjusted(-2, -2, 2, 2);
+  }
+  void paint(QPainter *painter, const QStyleOptionGraphicsItem *, QWidget *) override {
+    painter->setFont(font_);
+    painter->setPen(color_);
+    painter->drawText(offset_ + QPointF(0, QFontMetricsF(font_).ascent()), text_);
+  }
+private:
+  QString text_;
+  QColor color_;
+  QFont font_ = QFont("Arial", 10);
+  QPointF offset_;
+};
+
 struct DiagramHoverSample {
   QPointF point;
   double t;
@@ -147,6 +179,10 @@ void FrameView::setModel(const QVector<QPointF> &nodes, const QStringList &names
                          const QVector<QPair<int, int>> &rods, const QStringList &rodNames) {
   if (nodes_.isEmpty() && !nodes.isEmpty()) fitPending_ = true;
   nodes_ = nodes; nodeNames_ = names; rods_ = rods; rodNames_ = rodNames;
+  if (!batching_) redraw();
+}
+void FrameView::setHingeNodes(const QVector<bool> &hinges) {
+  hingeNodes_ = hinges;
   if (!batching_) redraw();
 }
 void FrameView::setDiagram(const QVector<mohr::CurvePointDto> &points, const QString &title,
@@ -260,6 +296,37 @@ void FrameView::addDiagramLabel(const QPointF &point, const QPointF &outward,
                                 const QString &text) {
   scene_.addItem(new DiagramValueItem(point, text, diagramColor_, outward));
 }
+void FrameView::addDiagramNodeName(const QPointF &point, const QString &text) {
+  if (text.isEmpty()) return;
+  auto *item = new DiagramNodeNameItem(point, text, colors_.frame);
+  scene_.addItem(item);
+  const qreal width = item->textWidth(), height = item->textHeight();
+  const QPointF positions[] = {
+    {11, -height-8}, {-width-11, -height-8},
+    {11, 8}, {-width-11, 8}
+  };
+  qreal bestPenalty = std::numeric_limits<qreal>::infinity();
+  QPointF best = positions[0];
+  for (const QPointF &offset : positions) {
+    item->setOffset(offset);
+    const QRectF candidate = item->deviceTransform(viewportTransform())
+                               .mapRect(item->boundingRect());
+    qreal penalty = 0;
+    for (auto *other : scene_.items()) {
+      if (other == item) continue;
+      if (other->type() != QGraphicsTextItem::Type &&
+          dynamic_cast<DiagramValueItem*>(other) == nullptr &&
+          dynamic_cast<DiagramNodeNameItem*>(other) == nullptr) continue;
+      const QRectF occupied = other->deviceTransform(viewportTransform())
+                              .mapRect(other->boundingRect()).adjusted(-3,-3,3,3);
+      const QRectF overlap = candidate.intersected(occupied);
+      penalty += overlap.width()*overlap.height();
+    }
+    if (penalty < bestPenalty) { bestPenalty = penalty; best = offset; }
+    if (penalty == 0) break;
+  }
+  item->setOffset(best);
+}
 void FrameView::addArrow(const QPointF &start, const QPointF &end,
                          const QColor &color, const QString &label) {
   QPen pen(color, 2.5);
@@ -349,11 +416,6 @@ void FrameView::redraw() {
     }
     if (i < loadsRods_.size()) {
       const auto &r = loadsRods_[i];
-      for (const auto &entry : {std::pair{r.hinge_start,start}, std::pair{r.hinge_end,end}}) {
-        if (entry.first)
-          scene_.addEllipse(entry.second.x()-8, entry.second.y()-8, 16, 16,
-            QPen(colors_.frame, 2), QBrush(colors_.canvas))->setZValue(8);
-      }
       if (!diagramOnly_ && (std::abs(r.qx) > 1e-10 || std::abs(r.qy) > 1e-10)) {
         const QPointF load(r.qx, -r.qy), direction = normalized(load);
         QPen spine(loadColor, 2.5);
@@ -391,12 +453,18 @@ void FrameView::redraw() {
   }
   for (int i = 0; i < nodes_.size(); ++i) {
     const QPointF p = screenPoint(i);
-    auto *dot = scene_.addEllipse(p.x() - 5, p.y() - 5, 10, 10,
-                                   QPen(colors_.frame, 2), QBrush(colors_.canvas));
+    const bool epureView = diagramOnly_ || !diagram_.isEmpty();
+    const bool hinge = i < hingeNodes_.size() && hingeNodes_[i];
+    const qreal radius = hinge ? 8.0 : epureView ? 3.0 : 5.0;
+    auto *dot = scene_.addEllipse(-radius, -radius, 2*radius, 2*radius,
+      QPen(colors_.frame, hinge ? 2.0 : 1.5),
+      QBrush(hinge || !epureView ? colors_.canvas : colors_.frame));
+    dot->setPos(p);
+    if (epureView) dot->setFlag(QGraphicsItem::ItemIgnoresTransformations);
     dot->setFlag(QGraphicsItem::ItemIsSelectable);
     dot->setData(0, false); dot->setData(1, i);
     dot->setZValue(10);
-    if (!diagramOnly_) addLabel(p, nodeNames_.value(i), colors_.frame);
+    if (!epureView) addLabel(p, nodeNames_.value(i), colors_.frame);
   }
   // Для N/Q положительная ордината идёт по местной +Y.
   // M сохраняет принятое отображение на растянутой стороне.
@@ -575,6 +643,9 @@ void FrameView::redraw() {
     if (std::abs(r.mz) > 1e-10)
       addMoment(p, r.mz, colors_.reactions, "M", actualReactions_);
   }
+  if (diagramOnly_ || !diagram_.isEmpty())
+    for (int i = 0; i < nodes_.size(); ++i)
+      addDiagramNodeName(screenPoint(i), nodeNames_.value(i));
   QRectF bounds = scene_.itemsBoundingRect().adjusted(-90, -90, 90, 90);
   if (bounds.width() < 100) bounds.adjust(-50, 0, 50, 0);
   if (bounds.height() < 100) bounds.adjust(0, -50, 0, 50);

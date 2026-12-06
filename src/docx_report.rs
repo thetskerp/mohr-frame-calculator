@@ -290,7 +290,7 @@ pub fn build_fem_word_report(
     }
     body.push_str(r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1008" w:right="1008" w:bottom="1008" w:left="1008"/></w:sectPr>"#);
     let document_xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>{body}</w:body></w:document>"#
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>{body}</w:body></w:document>"#
     );
     let mut relationships = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
@@ -1710,6 +1710,12 @@ fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let mut xml = String::from(
         r#"<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblLayout w:type="autofit"/><w:tblBorders><w:top w:val="single" w:sz="4" w:color="D9D9D9"/><w:left w:val="single" w:sz="4" w:color="D9D9D9"/><w:bottom w:val="single" w:sz="4" w:color="D9D9D9"/><w:right w:val="single" w:sz="4" w:color="D9D9D9"/><w:insideH w:val="single" w:sz="4" w:color="D9D9D9"/><w:insideV w:val="single" w:sz="4" w:color="D9D9D9"/></w:tblBorders><w:tblCellMar><w:top w:w="90" w:type="dxa"/><w:left w:w="90" w:type="dxa"/><w:bottom w:w="90" w:type="dxa"/><w:right w:w="90" w:type="dxa"/></w:tblCellMar></w:tblPr>"#,
     );
+    xml.push_str("<w:tblGrid>");
+    let column_width = 10_224 / headers.len().max(1);
+    for _ in headers {
+        xml.push_str(&format!(r#"<w:gridCol w:w="{column_width}"/>"#));
+    }
+    xml.push_str("</w:tblGrid>");
     xml.push_str("<w:tr><w:trPr><w:tblHeader/></w:trPr>");
     for header in headers {
         xml.push_str(&table_cell(header, true, false));
@@ -2199,6 +2205,40 @@ mod tests {
     use crate::{
         DiagramKind, FiberSide, Node, Ordinate, Point, Rod, SupportDirection, SupportMotion,
     };
+    use quick_xml::{events::Event, name::ResolveResult, NsReader};
+    use std::io::Read;
+    use zip::ZipArchive;
+
+    fn assert_valid_docx_parts(bytes: &[u8]) {
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        for index in 0..archive.len() {
+            let mut part = archive.by_index(index).unwrap();
+            let name = part.name().unwrap().into_owned();
+            if !name.ends_with(".xml") && !name.ends_with(".rels") {
+                continue;
+            }
+            let mut xml = String::new();
+            part.read_to_string(&mut xml).unwrap();
+            let mut reader = NsReader::from_str(&xml);
+            loop {
+                let (namespace, event) = reader.read_resolved_event().unwrap();
+                assert!(
+                    !matches!(namespace, ResolveResult::Unknown(_)),
+                    "необъявленное пространство имён в {name}"
+                );
+                if matches!(event, Event::Eof) {
+                    break;
+                }
+            }
+            if name == "word/document.xml" {
+                assert_eq!(
+                    xml.matches("<w:tbl>").count(),
+                    xml.matches("<w:tblGrid>").count(),
+                    "у каждой таблицы должна быть сетка"
+                );
+            }
+        }
+    }
 
     fn zero() -> Diagram {
         Diagram::new(
@@ -2282,6 +2322,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_valid_docx_parts(&bytes);
         assert!(bytes.starts_with(b"PK\x03\x04"));
         assert!(bytes
             .windows("word/document.xml".len())
@@ -2525,6 +2566,7 @@ mod tests {
         let result = input.solve(&model).unwrap();
         let full =
             build_fem_word_report(&model, &input, &result, FemReportSections::default()).unwrap();
+        assert_valid_docx_parts(&full);
         assert!(full.starts_with(b"PK"));
         assert!(full
             .windows("word/media/fem_epure_".len())

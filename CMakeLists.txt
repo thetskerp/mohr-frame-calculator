@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS version" FORCE)
 endif()
-project(MohrFrameQt VERSION 0.9.3 LANGUAGES CXX)
+project(MohrFrameQt VERSION 0.9.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,7 +19,8 @@ option(MOHR_BUILD_RUST_CORE "Build the Rust static library with Cargo" ON)
 if(RUST_PROFILE STREQUAL "release")
   set(RUST_FLAG --release)
 endif()
-set(RUST_ROOT "${CMAKE_SOURCE_DIR}/target/${RUST_PROFILE}")
+set(MOHR_CARGO_TARGET_DIR "${CMAKE_SOURCE_DIR}/target" CACHE PATH "Cargo target directory")
+set(RUST_ROOT "${MOHR_CARGO_TARGET_DIR}/${RUST_PROFILE}")
 set(RUST_LIBRARY "${RUST_ROOT}/${CMAKE_STATIC_LIBRARY_PREFIX}mohr_frame${CMAKE_STATIC_LIBRARY_SUFFIX}")
 if(WIN32)
   set(RUST_LIBRARY "${RUST_ROOT}/mohr_frame.lib")
@@ -28,7 +29,7 @@ set(MOHR_RUST_LIBRARY "${RUST_LIBRARY}" CACHE FILEPATH "Rust static library")
 
 if(MOHR_BUILD_RUST_CORE)
   add_custom_target(rust_core ALL
-    COMMAND ${CMAKE_COMMAND} -E env CARGO_TARGET_DIR=${CMAKE_SOURCE_DIR}/target
+    COMMAND ${CMAKE_COMMAND} -E env CARGO_TARGET_DIR=${MOHR_CARGO_TARGET_DIR}
       MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
       RUSTC=${RUSTC_EXECUTABLE}
       ${CARGO_EXECUTABLE} build --locked --lib --no-default-features ${RUST_FLAG}
@@ -47,13 +48,15 @@ add_executable(mohr-frame-qt
   qt/property_editor.h
   qt/frame_view.cpp
   qt/frame_view.h
+  qt/floor_scheme_view.cpp
+  qt/floor_scheme_view.h
   qt/resources.qrc)
 if(MOHR_BUILD_RUST_CORE)
   add_dependencies(mohr-frame-qt rust_core)
 endif()
 target_include_directories(mohr-frame-qt PRIVATE
-  "${CMAKE_SOURCE_DIR}/target/cxxbridge"
-  "${CMAKE_SOURCE_DIR}/target/cxxbridge/rust")
+  "${MOHR_CARGO_TARGET_DIR}/cxxbridge"
+  "${MOHR_CARGO_TARGET_DIR}/cxxbridge/rust")
 target_link_libraries(mohr-frame-qt PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets "${MOHR_RUST_LIBRARY}")
 if(APPLE)
   target_link_libraries(mohr-frame-qt PRIVATE

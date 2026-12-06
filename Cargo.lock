@@ -1863,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "mohr-frame"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "calamine",
  "csv",
@@ -1871,9 +1871,11 @@ dependencies = [
  "cxx-build",
  "eframe",
  "image",
+ "quick-xml 0.42.0",
  "rfd",
  "ron",
  "serde",
+ "zip",
 ]
 
 [[package]]

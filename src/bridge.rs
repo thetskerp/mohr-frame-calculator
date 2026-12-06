@@ -10,6 +10,7 @@ use crate::{
     calculate_thermal_displacement_components_with_rounding,
     docx_report::{build_fem_word_report, build_word_report_with_rounding, FemReportSections},
     fem::{FemMember, FemNode, FemProject, FemResult, PointLoad, SupportKind, UnitComponent},
+    floor_scheme::FloorScheme,
     import::{import_csv_directory, import_xlsx, ImportedModel},
     next_node_id,
     project::{
@@ -136,6 +137,22 @@ pub mod ffi {
         mz: f64,
     }
 
+    struct FloorSegmentDto {
+        first_node: u32,
+        last_node: u32,
+        first_rod: u32,
+        last_rod: u32,
+        ground_rank: u8,
+        bending_rank: u8,
+        stage: u8,
+    }
+
+    struct FloorHingeDto {
+        node_index: u32,
+        fx: f64,
+        fy: f64,
+    }
+
     struct ResultLineDto {
         effect: u8,
         component: u8,
@@ -190,6 +207,14 @@ pub mod ffi {
         ) -> Result<f64>;
         fn document_reactions(document: &Document, load_case: u8) -> Vec<ReactionDto>;
         fn document_fem_details(document: &Document) -> String;
+        fn document_solve_floor(document: &mut Document) -> Result<()>;
+        fn document_floor_segments(document: &Document) -> Vec<FloorSegmentDto>;
+        fn document_floor_hinges(document: &Document) -> Vec<FloorHingeDto>;
+        fn document_floor_reactions(document: &Document) -> Vec<ReactionDto>;
+        fn document_floor_curve(document: &Document, field: u8) -> Vec<CurvePointDto>;
+        fn document_floor_ordinate(document: &Document, field: u8, rod: u32, t: f64)
+            -> Result<f64>;
+        fn document_floor_details(document: &Document, from_right: bool) -> String;
         fn document_results(document: &Document) -> Result<Vec<ResultLineDto>>;
 
         fn document_add_node(document: &mut Document, id: &str, x: f64, y: f64) -> Result<()>;
@@ -318,6 +343,7 @@ pub struct Document {
     data: ProjectData,
     path: Option<PathBuf>,
     fem_result: Option<FemResult>,
+    floor_result: Option<FloorScheme>,
     revision: u64,
 }
 
@@ -344,6 +370,7 @@ fn new_document() -> Box<Document> {
         data: blank_data(),
         path: None,
         fem_result: None,
+        floor_result: None,
         revision: 0,
     })
 }
@@ -353,6 +380,7 @@ fn clone_document(document: &Document) -> Box<Document> {
         data: document.data.clone(),
         path: document.path.clone(),
         fem_result: document.fem_result.clone(),
+        floor_result: document.floor_result.clone(),
         revision: document.revision,
     })
 }
@@ -363,6 +391,7 @@ fn load_document(path: &str) -> Result<Box<Document>, String> {
         data: loaded.data,
         path: Some(loaded.path),
         fem_result: None,
+        floor_result: None,
         revision: 0,
     }))
 }
@@ -847,6 +876,251 @@ fn document_fem_details(document: &Document) -> String {
     text
 }
 
+fn document_solve_floor(document: &mut Document) -> Result<(), String> {
+    document.data.fem.reconcile(&document.data.model);
+    document.floor_result = Some(FloorScheme::calculate(
+        &document.data.model,
+        &document.data.fem,
+    )?);
+    Ok(())
+}
+
+fn document_floor_segments(document: &Document) -> Vec<ffi::FloorSegmentDto> {
+    document
+        .floor_result
+        .as_ref()
+        .map(|floor| {
+            floor
+                .segments
+                .iter()
+                .map(|segment| ffi::FloorSegmentDto {
+                    first_node: segment.first_node as u32,
+                    last_node: segment.last_node as u32,
+                    first_rod: segment.first_rod as u32,
+                    last_rod: segment.last_rod as u32,
+                    ground_rank: segment.ground_rank as u8,
+                    bending_rank: segment.bending_rank as u8,
+                    stage: segment.stage as u8,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn document_floor_hinges(document: &Document) -> Vec<ffi::FloorHingeDto> {
+    document
+        .floor_result
+        .as_ref()
+        .map(|floor| {
+            floor
+                .hinges
+                .iter()
+                .enumerate()
+                .map(|(index, &node)| ffi::FloorHingeDto {
+                    node_index: node as u32,
+                    fx: floor.hinge_forces[index][0],
+                    fy: floor.hinge_forces[index][1],
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn document_floor_reactions(document: &Document) -> Vec<ffi::ReactionDto> {
+    document
+        .floor_result
+        .as_ref()
+        .map(|floor| {
+            floor
+                .reactions
+                .iter()
+                .enumerate()
+                .map(|(index, reaction)| ffi::ReactionDto {
+                    node_index: index as u32,
+                    x: reaction[0],
+                    y: reaction[1],
+                    mz: reaction[2],
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn document_floor_curve(document: &Document, field: u8) -> Vec<ffi::CurvePointDto> {
+    let Some(floor) = &document.floor_result else {
+        return Vec::new();
+    };
+    floor
+        .member_sections
+        .iter()
+        .enumerate()
+        .flat_map(|(rod, sections)| {
+            let reversed = document.data.model.rods[rod].start_node
+                != floor.nodes[floor.rods.iter().position(|&id| id == rod).unwrap_or(0)];
+            let ordered: Vec<_> = if reversed {
+                sections.iter().rev().collect()
+            } else {
+                sections.iter().collect()
+            };
+            ordered
+                .into_iter()
+                .map(move |(t, section)| ffi::CurvePointDto {
+                    rod_index: rod as u32,
+                    t: if reversed { 1.0 - t } else { *t },
+                    value: match field {
+                        1 => section.q,
+                        _ => section.m,
+                    },
+                })
+        })
+        .collect()
+}
+
+fn document_floor_ordinate(
+    document: &Document,
+    field: u8,
+    rod: u32,
+    t: f64,
+) -> Result<f64, String> {
+    if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+        return Err("сечение вне стержня".into());
+    }
+    let floor = document
+        .floor_result
+        .as_ref()
+        .ok_or("сначала рассчитайте поэтажную схему")?;
+    let order = floor
+        .rods
+        .iter()
+        .position(|&id| id == rod as usize)
+        .ok_or("стержень не найден")?;
+    let reverse = document.data.model.rods[rod as usize].start_node != floor.nodes[order];
+    let section = floor
+        .section(rod as usize, if reverse { 1.0 - t } else { t })
+        .ok_or("сечение не найдено")?;
+    Ok(if field == 1 { section.q } else { section.m })
+}
+
+fn document_floor_details(document: &Document, from_right: bool) -> String {
+    let Some(floor) = &document.floor_result else {
+        return "Нажмите «Построить и рассчитать». Поэтажная схема доступна для горизонтальной балки с внутренними шарнирами.".into();
+    };
+    let model = &document.data.model;
+    let mut text = format!(
+        "Поэтажная схема: {} участков, {} внутренних шарниров.\nПроверены число и независимость связей всей балки.\n",
+        floor.segments.len(), floor.hinges.len()
+    );
+    let mut order: Vec<_> = (0..floor.segments.len()).collect();
+    order.sort_by(|&a, &b| {
+        floor.segments[a]
+            .stage
+            .cmp(&floor.segments[b].stage)
+            .then_with(|| {
+                let xa = model.nodes[floor.segments[a].first_node].position.x;
+                let xb = model.nodes[floor.segments[b].first_node].position.x;
+                if from_right {
+                    xb.total_cmp(&xa)
+                } else {
+                    xa.total_cmp(&xb)
+                }
+            })
+    });
+    let max_stage = floor
+        .segments
+        .iter()
+        .map(|segment| segment.stage)
+        .max()
+        .unwrap_or(0);
+    for (displayed, index) in order.into_iter().enumerate() {
+        let segment = &floor.segments[index];
+        text.push_str(&format!(
+            "\nЭтаж {}, участок {}: {}—{}, связи с основанием: ранг {}, изгибный ранг {}. {}\n",
+            max_stage + 1 - segment.stage,
+            displayed + 1,
+            model.nodes[segment.first_node].id,
+            model.nodes[segment.last_node].id,
+            segment.ground_rank,
+            segment.bending_rank,
+            if segment.bending_rank == 0 {
+                "Подвешенный участок: рассчитывается первым."
+            } else {
+                "Несущий участок: принимает силы от соседних шарниров."
+            }
+        ));
+        for &rod in &floor.rods[segment.first_rod..=segment.last_rod] {
+            let sections = &floor.member_sections[rod];
+            if let (Some((_, start)), Some((_, end))) = (sections.first(), sections.last()) {
+                let position = floor.rods.iter().position(|&id| id == rod).unwrap_or(0);
+                let x0 = model.nodes[floor.nodes[position]].position.x;
+                let x1 = model.nodes[floor.nodes[position + 1]].position.x;
+                let length = x1 - x0;
+                let member = &document.data.fem.members[rod];
+                let middle = floor.section(rod, 0.5).unwrap_or(*start);
+                let mut q = format!(
+                    "Q(x) = {} + ({})·x",
+                    crate::format_number(start.q),
+                    crate::format_number(member.qy)
+                );
+                let mut m = format!(
+                    "M(x) = {} + ({})·x + ({})·x²/2",
+                    crate::format_number(start.m),
+                    crate::format_number(start.q),
+                    crate::format_number(member.qy)
+                );
+                let forward = model.rods[rod].start_node == floor.nodes[position];
+                for load in &member.point_loads {
+                    let at = if forward { load.xi } else { 1.0 - load.xi } * length;
+                    q.push_str(&format!(
+                        " + ({})·H(x−{})",
+                        crate::format_number(load.fy),
+                        crate::format_number(at)
+                    ));
+                    m.push_str(&format!(
+                        " + [({})·(x−{}) − ({})]·H(x−{})",
+                        crate::format_number(load.fy),
+                        crate::format_number(at),
+                        crate::format_number(load.mz),
+                        crate::format_number(at)
+                    ));
+                }
+                text.push_str(&format!(
+                    "  Стержень {}, x слева направо, 0 ≤ x ≤ {}\n  {q}\n  {m}\n  Сечения: M(0)={}, M(L/2)={}, M(L)={}; Q(0)={}, Q(L/2)={}, Q(L)={}\n",
+                    model.rods[rod].id,
+                    crate::format_number(length),
+                    crate::format_number(start.m),
+                    crate::format_number(middle.m),
+                    crate::format_number(end.m),
+                    crate::format_number(start.q),
+                    crate::format_number(middle.q),
+                    crate::format_number(end.q)
+                ));
+            }
+        }
+    }
+    text.push_str("\nСилы в шарнирах (на левый участок; на правый — противоположные):\n");
+    for (index, &node) in floor.hinges.iter().enumerate() {
+        text.push_str(&format!(
+            "  {}: H={}, V={}\n",
+            model.nodes[node].id,
+            crate::format_number(floor.hinge_forces[index][0]),
+            crate::format_number(floor.hinge_forces[index][1])
+        ));
+    }
+    text.push_str("\nОпорные реакции исходной балки:\n");
+    for (index, reaction) in floor.reactions.iter().enumerate() {
+        if reaction.iter().any(|value| value.abs() > 1e-9) {
+            text.push_str(&format!(
+                "  {}: Rx={}, Ry={}, Mz={}\n",
+                model.nodes[index].id,
+                crate::format_number(reaction[0]),
+                crate::format_number(reaction[1]),
+                crate::format_number(reaction[2])
+            ));
+        }
+    }
+    text
+}
+
 fn document_results(document: &Document) -> Result<Vec<ffi::ResultLineDto>, String> {
     let decimals = document
         .data
@@ -936,6 +1210,7 @@ fn document_results(document: &Document) -> Result<Vec<ffi::ResultLineDto>, Stri
 fn changed(document: &mut Document) {
     document.revision += 1;
     document.fem_result = None;
+    document.floor_result = None;
 }
 
 fn validate_draft(model: &StructuralModel) -> Result<(), String> {
@@ -1806,6 +2081,7 @@ fn import_draft_nodes(draft: &ImportDraft) -> Vec<ffi::NodeDto> {
         },
         path: None,
         fem_result: None,
+        floor_result: None,
         revision: 0,
     };
     document_nodes(&temp)
@@ -1820,6 +2096,7 @@ fn import_draft_rods(draft: &ImportDraft) -> Vec<ffi::RodDto> {
         },
         path: None,
         fem_result: None,
+        floor_result: None,
         revision: 0,
     };
     document_rods(&temp)

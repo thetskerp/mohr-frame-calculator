@@ -1,6 +1,7 @@
 #pragma once
 
 #include "frame_view.h"
+#include "floor_scheme_view.h"
 #include "mohr-frame/src/bridge.rs.h"
 
 #include <QMainWindow>
@@ -48,6 +49,7 @@ private:
   void settingsEditor();
   void reportOptions();
   void solveFem();
+  void solveFloor();
   void transferFem();
   void showError(const QString &message);
   QString pathForSave();
@@ -61,9 +63,14 @@ private:
 
   rust::Box<mohr::Document> document_;
   QTabWidget *tabs_ = nullptr;
-  // 0..4 — основные страницы, 5 — ручные эпюры, 6 — схема МКЭ, 7 — местные оси.
-  FrameView *views_[8] = {};
+  // 0..4 — основные страницы, 5 — ручные эпюры, 6 — схема МКЭ,
+  // 7 — местные оси, 8 — эпюры поэтажного расчёта.
+  FrameView *views_[9] = {};
   QTabWidget *manualSceneTabs_ = nullptr;
+  QTabWidget *floorTabs_ = nullptr;
+  FloorSchemeView *floorSchemeView_ = nullptr;
+  QComboBox *floorSideChoice_ = nullptr;
+  QComboBox *floorPinChoice_ = nullptr;
   QTabWidget *femSceneTabs_ = nullptr;
   QComboBox *axisRodChoice_ = nullptr;
   QLabel *axisDescription_ = nullptr;
@@ -85,6 +92,9 @@ private:
   int reportFlags_ = 63;
   bool femSolved_ = false;
   int femField_ = 0;
+  int floorField_ = 0;
+  bool floorFromRight_ = true;
+  bool floorPinOnRight_ = true;
   int femCase_ = 0;
   int manualFields_[3] = {0, 3, 3};
   double lastPrepareMs_ = 0.0;

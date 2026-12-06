@@ -36,6 +36,7 @@ public:
   explicit FrameView(QWidget *parent = nullptr);
   void setModel(const QVector<QPointF> &nodes, const QStringList &nodeNames,
                 const QVector<QPair<int, int>> &rods, const QStringList &rodNames);
+  void setHingeNodes(const QVector<bool> &hinges);
   void setDiagram(const QVector<mohr::CurvePointDto> &points, const QString &title,
                   const QColor &color, int decimals);
   void setDiagramValueProvider(std::function<double(int, double)> provider);
@@ -75,6 +76,7 @@ private:
                 const QPointF &offset = QPointF(8, -22));
   void addDiagramLabel(const QPointF &point, const QPointF &outward,
                        const QString &text);
+  void addDiagramNodeName(const QPointF &point, const QString &text);
   void addArrow(const QPointF &start, const QPointF &end, const QColor &color,
                 const QString &label);
   void addMoment(const QPointF &point, double value, const QColor &color,
@@ -82,6 +84,7 @@ private:
   QGraphicsScene scene_;
   QVector<QPointF> nodes_;
   QStringList nodeNames_;
+  QVector<bool> hingeNodes_;
   QVector<QPair<int, int>> rods_;
   QVector<bool> localAxisFromEnd_;
   QStringList rodNames_;

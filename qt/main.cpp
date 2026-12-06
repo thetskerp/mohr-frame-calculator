@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
   QApplication app(argc, argv);
   app.setApplicationName("Mohr Frame");
   app.setOrganizationName("Mohr Frame");
-  app.setApplicationVersion("0.9.3");
+  app.setApplicationVersion("0.9.4");
   QApplication::setStyle(QStyleFactory::create("Fusion"));
   app.setFont(QFont("Arial", 10));
   QFontDatabase::addApplicationFont(":/fonts/OpenGostTypeA-Regular.ttf");
@@ -28,12 +28,16 @@ int main(int argc, char **argv) {
   bool geometrySmoke = false;
   bool propertySmoke = false;
   bool axesSmoke = false;
+  bool floorSmoke = false;
+  bool floorDiagramSmoke = false;
   for (int i = 1; i < argc; ++i) {
     const QString arg = QString::fromLocal8Bit(argv[i]);
     if (arg == "--smoke-test") smoke = true;
     else if (arg == "--smoke-geometry") geometrySmoke = true;
     else if (arg == "--smoke-property") propertySmoke = true;
     else if (arg == "--smoke-axes") axesSmoke = true;
+    else if (arg == "--smoke-floor") floorSmoke = true;
+    else if (arg == "--smoke-floor-diagram") { floorSmoke = true; floorDiagramSmoke = true; }
     else if (arg.startsWith("--screenshot=")) screenshot = arg.mid(13);
     else file = arg;
   }
@@ -55,7 +59,22 @@ int main(int argc, char **argv) {
       }
     }
   });
-  if (smoke) QTimer::singleShot(geometrySmoke || propertySmoke ? 650 : 350, &app,
+  if (floorSmoke) QTimer::singleShot(150, &window, [&window] {
+    for (auto *action : window.findChildren<QAction*>()) {
+      if (action->text().startsWith("Построить поэтажную схему")) {
+        action->trigger();
+        break;
+      }
+    }
+  });
+  if (floorDiagramSmoke) QTimer::singleShot(300, &window, [&window] {
+    for (auto *tabs : window.findChildren<QTabWidget*>()) {
+      for (int index = 0; index < tabs->count(); ++index) {
+        if (tabs->tabText(index) == "Эпюры M / Q") tabs->setCurrentIndex(index);
+      }
+    }
+  });
+  if (smoke) QTimer::singleShot(geometrySmoke || propertySmoke || floorSmoke ? 650 : 350, &app,
                                [&window,&app,screenshot,geometrySmoke,propertySmoke] {
     auto *widget = geometrySmoke || propertySmoke ? QApplication::activeModalWidget() : &window;
     if (!screenshot.isEmpty() && widget) widget->grab().save(screenshot);
