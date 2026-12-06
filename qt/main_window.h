@@ -44,6 +44,7 @@ private:
   void propertyEditor();
   void diagramEditor();
   void motionEditor();
+  void manualMotionEditor();
   void settingsEditor();
   void reportOptions();
   void solveFem();

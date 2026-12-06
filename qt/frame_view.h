@@ -6,6 +6,7 @@
 #include <QColor>
 #include <QVector>
 #include <QString>
+#include <functional>
 
 namespace mohr {
 struct NodeDto;
@@ -37,6 +38,7 @@ public:
                 const QVector<QPair<int, int>> &rods, const QStringList &rodNames);
   void setDiagram(const QVector<mohr::CurvePointDto> &points, const QString &title,
                   const QColor &color, int decimals);
+  void setDiagramValueProvider(std::function<double(int, double)> provider);
   void setReactions(const QVector<mohr::ReactionDto> &reactions, bool actual,
                     int decimals);
   void setLoads(const QVector<mohr::NodeDto> &nodes,
@@ -51,6 +53,7 @@ public:
   void setLocalAxisDirections(const QVector<bool> &fromEnd);
   void setShowLocalAxes(bool enabled);
   void setUseLocalAxesForDiagram(bool enabled);
+  void setDiagramPositiveAlongLocalY(bool enabled);
   void beginUpdate() { batching_ = true; }
   void endUpdate() { batching_ = false; redraw(); }
   void resetView();
@@ -90,6 +93,7 @@ private:
   QVector<mohr::MotionDto> motions_;
   QVector<mohr::RodDto> temperatures_;
   QString diagramTitle_;
+  std::function<double(int, double)> diagramValueProvider_;
   QColor diagramColor_ = QColor("#ff9a48");
   ViewColors colors_;
   int decimals_ = 2;
@@ -99,6 +103,7 @@ private:
   bool diagramOnly_ = false;
   bool showLocalAxes_ = false;
   bool useLocalAxesForDiagram_ = false;
+  bool diagramPositiveAlongLocalY_ = false;
   bool fitPending_ = true;
   bool batching_ = false;
   double diagramHeight_ = 1.0;

@@ -775,12 +775,29 @@ impl TemperatureLoad {
     }
 }
 
+/// Правило автоматического выбора местной оси X стержня.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalAxisMode {
+    /// Местная X идёт от сохранённой начальной точки стержня к конечной.
+    #[default]
+    EndpointOrder,
+    /// Местная X направлена вправо, а для вертикального стержня вверх.
+    RightOrUp,
+}
+
+fn legacy_local_axis_mode() -> LocalAxisMode {
+    LocalAxisMode::RightOrUp
+}
+
 /// Узловая модель рамы и точка, перемещения которой определяются.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StructuralModel {
     pub nodes: Vec<Node>,
     pub rods: Vec<Rod>,
     pub target_node: usize,
+    /// Отсутствующее поле в проектах v0.9.2 сохраняет прежнее правило осей.
+    #[serde(default = "legacy_local_axis_mode")]
+    pub local_axis_mode: LocalAxisMode,
     #[serde(default)]
     pub rigidity_presets: Vec<PropertyPreset>,
     #[serde(default)]
@@ -1213,7 +1230,7 @@ impl StructuralModel {
         })
     }
 
-    /// Начало местной X: вправо, для вертикали вверх; инверсия разворачивает X/Y.
+    /// Начало местной X определяется режимом проекта; инверсия разворачивает X/Y.
     pub fn local_axis_starts_at_end(&self, rod: &Rod) -> Result<bool, String> {
         let start = self
             .nodes
@@ -1225,10 +1242,10 @@ impl StructuralModel {
             .get(rod.end_node)
             .ok_or_else(|| format!("стержень {}: нет конечной точки", rod.id))?
             .position;
-        let automatic_reverse = if (end.x - start.x).abs() <= EPS {
-            end.y < start.y
-        } else {
-            end.x < start.x
+        let automatic_reverse = match self.local_axis_mode {
+            LocalAxisMode::EndpointOrder => false,
+            LocalAxisMode::RightOrUp if (end.x - start.x).abs() <= EPS => end.y < start.y,
+            LocalAxisMode::RightOrUp => end.x < start.x,
         };
         Ok(automatic_reverse ^ rod.local_axis_inverted)
     }
@@ -1903,6 +1920,36 @@ pub fn format_number(value: f64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn local_axis_mode_defaults_to_endpoint_order_and_keeps_manual_inversion() {
+        let mut model = StructuralModel {
+            nodes: vec![
+                Node {
+                    id: "A".into(),
+                    position: Point { x: 2.0, y: 0.0 },
+                },
+                Node {
+                    id: "B".into(),
+                    position: Point { x: 0.0, y: 0.0 },
+                },
+            ],
+            rods: vec![Rod::blank("AB".into(), 0, 1)],
+            ..StructuralModel::default()
+        };
+        assert_eq!(model.local_axis_mode, LocalAxisMode::EndpointOrder);
+        assert!(!model.local_axis_starts_at_end(&model.rods[0]).unwrap());
+
+        model.local_axis_mode = LocalAxisMode::RightOrUp;
+        assert!(model.local_axis_starts_at_end(&model.rods[0]).unwrap());
+        model.rods[0].local_axis_inverted = true;
+        assert!(!model.local_axis_starts_at_end(&model.rods[0]).unwrap());
+
+        model.nodes[0].position = Point { x: 0.0, y: 2.0 };
+        model.nodes[1].position = Point { x: 0.0, y: 0.0 };
+        model.rods[0].local_axis_inverted = false;
+        assert!(model.local_axis_starts_at_end(&model.rods[0]).unwrap());
+    }
+
     fn ordinate(value: f64) -> Ordinate {
         Ordinate::from_signed(value).unwrap()
     }
@@ -2040,6 +2087,7 @@ mod tests {
             ],
             rods: vec![rod],
             target_node: 1,
+            local_axis_mode: LocalAxisMode::EndpointOrder,
             ..Default::default()
         };
         let result = calculate_thermal_displacement_components_with_rounding(
@@ -2125,6 +2173,7 @@ mod tests {
                 unit_normal_rotation_diagram: Diagram::default(),
             }],
             target_node: 1,
+            local_axis_mode: LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),
@@ -2151,6 +2200,7 @@ mod tests {
             ],
             rods: vec![Rod::blank("AB".into(), 0, 1)],
             target_node: 1,
+            local_axis_mode: LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: vec![
@@ -2216,6 +2266,7 @@ mod tests {
             nodes: nodes.clone(),
             rods: vec![Rod::blank("AA-B".into(), 0, 1)],
             target_node: 0,
+            local_axis_mode: LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),
@@ -2260,6 +2311,7 @@ mod tests {
             ],
             rods: vec![Rod::blank("AB".into(), 0, 1)],
             target_node: 1,
+            local_axis_mode: LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),
@@ -2354,6 +2406,7 @@ mod tests {
                 unit_normal_rotation_diagram: Diagram::default(),
             }],
             target_node: 1,
+            local_axis_mode: LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),
@@ -2445,6 +2498,7 @@ mod tests {
             nodes,
             rods: vec![first, second],
             target_node: 2,
+            local_axis_mode: LocalAxisMode::EndpointOrder,
             supports: vec![],
             rigidity_presets: vec![
                 PropertyPreset {

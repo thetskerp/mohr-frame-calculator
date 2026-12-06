@@ -475,7 +475,23 @@ fn draw_diagrams(
         let end = transform.point(end_point);
         let direction = end - start;
         let unit = direction / direction.length().max(1.0e-6);
-        let normal = Vec2::new(-unit.y, unit.x);
+        let stored_normal = Vec2::new(-unit.y, unit.x);
+        let normal = if matches!(
+            choice,
+            DiagramChoice::Normal
+                | DiagramChoice::Shear
+                | DiagramChoice::UnitNormalX
+                | DiagramChoice::UnitNormalY
+                | DiagramChoice::UnitNormalRotation
+        ) {
+            if model.local_axis_starts_at_end(rod).unwrap_or(false) {
+                stored_normal
+            } else {
+                -stored_normal
+            }
+        } else {
+            stored_normal
+        };
         line_obstacles.push([start, end]);
         let mut curve = Vec::with_capacity(33);
         let mut previous: Option<(Pos2, Pos2)> = None;
@@ -697,6 +713,7 @@ mod tests {
             ],
             rods: Vec::new(),
             target_node: 0,
+            local_axis_mode: mohr_frame::LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::view_state::CanvasViewState;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 const PROJECT_FORMAT_ID: &str = "mohr-frame-project";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,7 +106,7 @@ fn save_project_with_paths(paths: &ProjectPaths, data: &ProjectData) -> Result<P
         format: PROJECT_FORMAT_ID.into(),
         schema_version: CURRENT_SCHEMA_VERSION,
         created_with: env!("CARGO_PKG_VERSION").into(),
-        minimum_reader: "0.9.2".into(),
+        minimum_reader: "0.9.3".into(),
         data: data.clone(),
     };
     let text = ron::ser::to_string_pretty(&file, ron::ser::PrettyConfig::default())
@@ -289,6 +289,9 @@ pub(crate) fn deserialize_project_text(text: &str) -> Result<(ProjectData, bool)
             data.model
                 .ensure_property_presets(data.rigidity, data.thermal_expansion);
         }
+        if schema_version < 9 {
+            data.model.local_axis_mode = crate::LocalAxisMode::EndpointOrder;
+        }
         return Ok((data, schema_version < CURRENT_SCHEMA_VERSION));
     }
 
@@ -312,6 +315,7 @@ pub(crate) fn deserialize_project_text(text: &str) -> Result<(ProjectData, bool)
         };
         data.model
             .ensure_property_presets(data.rigidity, data.thermal_expansion);
+        data.model.local_axis_mode = crate::LocalAxisMode::EndpointOrder;
         return Ok((data, true));
     }
 
@@ -541,6 +545,7 @@ mod tests {
                     unit_normal_rotation_diagram: Diagram::default(),
                 }],
                 target_node: 1,
+                local_axis_mode: crate::LocalAxisMode::EndpointOrder,
                 rigidity_presets: Vec::new(),
                 thermal_presets: Vec::new(),
                 supports: Vec::new(),
@@ -621,6 +626,7 @@ mod tests {
         data.model.rods[0].rigidity_preset_id = Some(7);
         data.model.rods[0].thermal_preset_id = Some(8);
         data.model.rods[0].local_axis_inverted = true;
+        data.model.local_axis_mode = crate::LocalAxisMode::RightOrUp;
         data.view_state.camera.zoom = 2.5;
         data.view_state.ordinate_scales[3] = 1.75;
         data.model.supports.push(SupportMotion {
@@ -673,6 +679,27 @@ mod tests {
     }
 
     #[test]
+    fn v092_file_without_axis_mode_keeps_the_previous_right_or_up_rule() {
+        let file = ProjectFileV2 {
+            format: PROJECT_FORMAT_ID.into(),
+            schema_version: 9,
+            created_with: "0.9.2".into(),
+            minimum_reader: "0.9.2".into(),
+            data: sample_data(),
+        };
+        let text = ron::ser::to_string(&file)
+            .unwrap()
+            .replace("local_axis_mode:EndpointOrder,", "");
+        assert!(!text.contains("local_axis_mode"));
+        let (loaded, migrated) = deserialize_project_text(&text).unwrap();
+        assert!(migrated);
+        assert_eq!(
+            loaded.model.local_axis_mode,
+            crate::LocalAxisMode::RightOrUp
+        );
+    }
+
+    #[test]
     fn v080_project_without_hinge_fields_opens_as_rigid_joints() {
         let file = ProjectFileV2 {
             format: PROJECT_FORMAT_ID.into(),
@@ -692,6 +719,10 @@ mod tests {
         assert!(!loaded.model.rods[0].release_start_moment);
         assert!(!loaded.model.rods[0].release_end_moment);
         assert!(!loaded.model.rods[0].local_axis_inverted);
+        assert_eq!(
+            loaded.model.local_axis_mode,
+            crate::LocalAxisMode::EndpointOrder
+        );
     }
 
     #[test]

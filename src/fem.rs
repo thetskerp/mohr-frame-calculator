@@ -191,6 +191,93 @@ pub struct MemberResult {
 }
 
 impl FemResult {
+    /// Опорные связи и реакции единичных систем для кинематического расчёта.
+    /// Существующие смещения сохраняются при повторном решении МКЭ.
+    pub fn kinematic_supports(
+        &self,
+        model: &StructuralModel,
+        input: &FemProject,
+    ) -> Result<Vec<SupportMotion>, String> {
+        let find = |component| {
+            self.units
+                .iter()
+                .find(|u| u.component == component)
+                .map(|u| &u.result)
+        };
+        let x = find(UnitComponent::X).ok_or("Включите единичную систему X")?;
+        let y = find(UnitComponent::Y).ok_or("Включите единичную систему Y")?;
+        let rotation = find(UnitComponent::Rotation);
+        let target = model
+            .nodes
+            .iter()
+            .position(|node| node.id == input.target_node_id)
+            .ok_or("Искомая точка МКЭ не найдена в раме")?;
+        if rotation.is_none() && !model.is_internal_hinge_node(target) {
+            return Err("Включите единичную систему φ".into());
+        }
+        let mut supports = Vec::new();
+        for (node, data) in input.nodes.iter().enumerate() {
+            let mut directions = Vec::new();
+            match data.support {
+                SupportKind::Free => {}
+                SupportKind::Fixed => directions.extend([
+                    SupportDirection::Horizontal,
+                    SupportDirection::Vertical,
+                    SupportDirection::Rotation,
+                ]),
+                SupportKind::Pin => {
+                    directions.extend([SupportDirection::Horizontal, SupportDirection::Vertical])
+                }
+                SupportKind::Roller | SupportKind::Guided => {
+                    let angle = data.normal_deg.to_radians();
+                    let direction = if angle.sin().abs() < 1e-10 {
+                        SupportDirection::Horizontal
+                    } else if angle.cos().abs() < 1e-10 {
+                        SupportDirection::Vertical
+                    } else {
+                        SupportDirection::Normal
+                    };
+                    directions.push(direction);
+                    if data.support == SupportKind::Guided {
+                        directions.push(SupportDirection::Rotation);
+                    }
+                }
+            }
+            for direction in directions {
+                let angle = data.normal_deg.to_radians();
+                let projection = |case: &LoadCaseResult| {
+                    let r = case.reactions[node];
+                    match direction {
+                        SupportDirection::Horizontal => r[0],
+                        SupportDirection::Vertical => r[1],
+                        SupportDirection::Rotation => r[2],
+                        SupportDirection::Normal => r[0] * angle.cos() + r[1] * angle.sin(),
+                    }
+                };
+                let displacement = model
+                    .supports
+                    .iter()
+                    .find(|old| {
+                        old.node == node
+                            && old.direction == direction
+                            && (direction != SupportDirection::Normal
+                                || (old.normal_deg - data.normal_deg).abs() < 1e-9)
+                    })
+                    .map_or(0.0, |old| old.displacement);
+                supports.push(SupportMotion {
+                    node,
+                    direction,
+                    normal_deg: data.normal_deg,
+                    displacement,
+                    unit_x_reaction: projection(x),
+                    unit_y_reaction: projection(y),
+                    unit_rotation_reaction: rotation.map_or(0.0, projection),
+                });
+            }
+        }
+        Ok(supports)
+    }
+
     /// Округление выполняется после решения СЛАУ, перед передачей в метод Мора.
     /// Исходные нагрузки, EA, EI и сохранённый результат МКЭ не меняются.
     pub fn apply_to_model_with_rounding(
@@ -326,68 +413,7 @@ impl FemResult {
                 rod.rigidity_preset_id = Some(id);
             }
         }
-        // Реакции трёх единичных систем нужны для −ΣRᵢcᵢ. Уже заданные
-        // смещения сохраняем для совпадающих связей.
-        let previous = &model.supports;
-        updated.supports.clear();
-        for (node, data) in input.nodes.iter().enumerate() {
-            let mut directions = Vec::new();
-            match data.support {
-                SupportKind::Free => {}
-                SupportKind::Fixed => directions.extend([
-                    SupportDirection::Horizontal,
-                    SupportDirection::Vertical,
-                    SupportDirection::Rotation,
-                ]),
-                SupportKind::Pin => {
-                    directions.extend([SupportDirection::Horizontal, SupportDirection::Vertical])
-                }
-                SupportKind::Roller | SupportKind::Guided => {
-                    let angle = data.normal_deg.to_radians();
-                    let direction = if angle.sin().abs() < 1e-10 {
-                        SupportDirection::Horizontal
-                    } else if angle.cos().abs() < 1e-10 {
-                        SupportDirection::Vertical
-                    } else {
-                        SupportDirection::Normal
-                    };
-                    directions.push(direction);
-                    if data.support == SupportKind::Guided {
-                        directions.push(SupportDirection::Rotation);
-                    }
-                }
-            }
-            for direction in directions {
-                let angle = data.normal_deg.to_radians();
-                let projection = |case: &LoadCaseResult| {
-                    let r = case.reactions[node];
-                    match direction {
-                        SupportDirection::Horizontal => r[0],
-                        SupportDirection::Vertical => r[1],
-                        SupportDirection::Rotation => r[2],
-                        SupportDirection::Normal => r[0] * angle.cos() + r[1] * angle.sin(),
-                    }
-                };
-                let displacement = previous
-                    .iter()
-                    .find(|old| {
-                        old.node == node
-                            && old.direction == direction
-                            && (direction != SupportDirection::Normal
-                                || (old.normal_deg - data.normal_deg).abs() < 1e-9)
-                    })
-                    .map_or(0.0, |old| old.displacement);
-                updated.supports.push(SupportMotion {
-                    node,
-                    direction,
-                    normal_deg: data.normal_deg,
-                    displacement,
-                    unit_x_reaction: projection(x),
-                    unit_y_reaction: projection(y),
-                    unit_rotation_reaction: rotation.map_or(0.0, projection),
-                });
-            }
-        }
+        updated.supports = self.kinematic_supports(model, input)?;
         updated.validate()?;
         Ok(updated)
     }
@@ -1414,7 +1440,8 @@ mod tests {
 
     #[test]
     fn local_axes_ignore_stored_endpoint_order_and_can_be_inverted() {
-        let (model, mut input) = beam(4.0);
+        let (mut model, mut input) = beam(4.0);
+        model.local_axis_mode = crate::LocalAxisMode::RightOrUp;
         input.nodes[0].support = SupportKind::Pin;
         input.nodes[1].support = SupportKind::Roller;
         input.members[0].qy = -3.0;

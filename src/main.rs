@@ -1899,6 +1899,7 @@ fn default_model() -> StructuralModel {
             unit_normal_rotation_diagram: zero_diagram(),
         }],
         target_node: 1,
+        local_axis_mode: mohr_frame::LocalAxisMode::EndpointOrder,
         rigidity_presets: Vec::new(),
         thermal_presets: Vec::new(),
         supports: Vec::new(),
@@ -1940,6 +1941,7 @@ fn migrate_legacy_frame(frame: Frame) -> StructuralModel {
     }
     StructuralModel {
         target_node: nodes.len().saturating_sub(1).min(1),
+        local_axis_mode: mohr_frame::LocalAxisMode::EndpointOrder,
         rigidity_presets: Vec::new(),
         thermal_presets: Vec::new(),
         supports: Vec::new(),

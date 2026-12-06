@@ -542,7 +542,14 @@ fn render_fem_epure_png(
         let dx = (end.0 - start.0) as f64;
         let dy = (end.1 - start.1) as f64;
         let length = dx.hypot(dy).max(1.0);
-        let normal = (-dy / length, dx / length);
+        // M оставляем на принятой стороне растянутого волокна;
+        // положительные N/Q откладываем вдоль местной +Y.
+        let side = if matches!(quantity, FemQuantity::Moment) {
+            1.0
+        } else {
+            -1.0
+        };
+        let normal = (side * -dy / length, side * dx / length);
         let ordinate_point = |t: f64, value: f64| -> (i32, i32) {
             (
                 (start.0 as f64 + dx * t + normal.0 * value * ordinate_scale).round() as i32,
@@ -2249,6 +2256,7 @@ mod tests {
                 unit_normal_rotation_diagram: zero(),
             }],
             target_node: 1,
+            local_axis_mode: crate::LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),

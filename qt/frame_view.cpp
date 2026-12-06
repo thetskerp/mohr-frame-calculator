@@ -5,14 +5,19 @@
 #include <QGraphicsItemGroup>
 #include <QGraphicsLineItem>
 #include <QGraphicsPathItem>
+#include <QGraphicsSceneHoverEvent>
 #include <QGraphicsTextItem>
 #include <QWheelEvent>
 #include <QShowEvent>
 #include <QElapsedTimer>
 #include <QFontMetricsF>
 #include <QPainter>
+#include <QPainterPathStroker>
+#include <QToolTip>
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <utility>
 
 static QPointF normalized(QPointF p) {
   const double length = std::hypot(p.x(), p.y());
@@ -48,11 +53,88 @@ private:
   QRectF bounds_;
 };
 
+struct DiagramHoverSample {
+  QPointF point;
+  double t;
+  double value;
+};
+
+class DiagramCurveItem final : public QGraphicsPathItem {
+public:
+  DiagramCurveItem(const QPainterPath &path, QVector<DiagramHoverSample> samples,
+                   QString rod, QString field, double length, bool localAxisFromEnd,
+                   int decimals, std::function<double(double)> exactValue)
+      : QGraphicsPathItem(path), samples_(std::move(samples)), rod_(std::move(rod)),
+        field_(std::move(field)), length_(length), localAxisFromEnd_(localAxisFromEnd),
+        decimals_(decimals), exactValue_(std::move(exactValue)) {
+    setAcceptHoverEvents(true);
+    setAcceptedMouseButtons(Qt::NoButton);
+    setZValue(5);
+  }
+
+  QPainterPath shape() const override {
+    QPainterPathStroker hitArea;
+    hitArea.setWidth(12.0);
+    return hitArea.createStroke(path());
+  }
+
+protected:
+  void hoverMoveEvent(QGraphicsSceneHoverEvent *event) override {
+    double bestDistance = std::numeric_limits<double>::infinity();
+    double t = 0.0, value = 0.0;
+    for (int i = 1; i < samples_.size(); ++i) {
+      const auto &left = samples_[i-1], &right = samples_[i];
+      const QPointF step = right.point - left.point;
+      const double squaredLength = QPointF::dotProduct(step, step);
+      const double fraction = squaredLength > 1e-12
+        ? std::clamp(QPointF::dotProduct(event->pos()-left.point, step) / squaredLength,
+                     0.0, 1.0)
+        : 0.0;
+      const QPointF nearest = left.point + step*fraction;
+      const QPointF offset = event->pos() - nearest;
+      const double squaredDistance = QPointF::dotProduct(offset, offset);
+      if (squaredDistance >= bestDistance) continue;
+      bestDistance = squaredDistance;
+      t = left.t + (right.t-left.t)*fraction;
+      value = left.value + (right.value-left.value)*fraction;
+    }
+    if (std::isfinite(bestDistance)) {
+      if (exactValue_) {
+        const double exact = exactValue_(t);
+        if (std::isfinite(exact)) value = exact;
+      }
+      const double x = (localAxisFromEnd_ ? 1.0-t : t)*length_;
+      if (std::abs(value) < 0.5 * std::pow(10.0, -decimals_)) value = 0.0;
+      QToolTip::showText(event->screenPos(),
+        QString("%1 · %2\nx = %3\n%2 = %4")
+          .arg(rod_, field_, QString::number(x, 'f', decimals_),
+               QString::number(value, 'f', decimals_)));
+    }
+    QGraphicsPathItem::hoverMoveEvent(event);
+  }
+
+  void hoverLeaveEvent(QGraphicsSceneHoverEvent *event) override {
+    QToolTip::hideText();
+    QGraphicsPathItem::hoverLeaveEvent(event);
+  }
+
+private:
+  QVector<DiagramHoverSample> samples_;
+  QString rod_;
+  QString field_;
+  double length_;
+  bool localAxisFromEnd_;
+  int decimals_;
+  std::function<double(double)> exactValue_;
+};
+
 FrameView::FrameView(QWidget *parent) : QGraphicsView(parent) {
   setScene(&scene_);
   setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
   setBackgroundBrush(colors_.canvas);
   setDragMode(QGraphicsView::ScrollHandDrag);
+  setMouseTracking(true);
+  viewport()->setMouseTracking(true);
   setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
   connect(&scene_, &QGraphicsScene::selectionChanged, this, [this] {
     auto items = scene_.selectedItems();
@@ -70,6 +152,10 @@ void FrameView::setModel(const QVector<QPointF> &nodes, const QStringList &names
 void FrameView::setDiagram(const QVector<mohr::CurvePointDto> &points, const QString &title,
                             const QColor &color, int decimals) {
   diagram_ = points; diagramTitle_ = title; diagramColor_ = color; decimals_ = decimals;
+  if (!batching_) redraw();
+}
+void FrameView::setDiagramValueProvider(std::function<double(int, double)> provider) {
+  diagramValueProvider_ = std::move(provider);
   if (!batching_) redraw();
 }
 void FrameView::setReactions(const QVector<mohr::ReactionDto> &reactions, bool actual, int decimals) {
@@ -103,6 +189,10 @@ void FrameView::setShowLocalAxes(bool enabled) {
 }
 void FrameView::setUseLocalAxesForDiagram(bool enabled) {
   useLocalAxesForDiagram_ = enabled;
+  if (!batching_) redraw();
+}
+void FrameView::setDiagramPositiveAlongLocalY(bool enabled) {
+  diagramPositiveAlongLocalY_ = enabled;
   if (!batching_) redraw();
 }
 void FrameView::setZoom(double value) {
@@ -219,6 +309,7 @@ void FrameView::addMoment(const QPointF &point, double value, const QColor &colo
 void FrameView::redraw() {
   QElapsedTimer elapsed;
   elapsed.start();
+  QToolTip::hideText();
   scene_.clear();
   const QColor loadColor = colors_.loads;
   QPointF center;
@@ -307,8 +398,8 @@ void FrameView::redraw() {
     dot->setZValue(10);
     if (!diagramOnly_) addLabel(p, nodeNames_.value(i), colors_.frame);
   }
-  // Ординаты откладываются по экранной нормали к местной X.
-  // Значения и знаки приходят из расчётного ядра Rust.
+  // Для N/Q положительная ордината идёт по местной +Y.
+  // M сохраняет принятое отображение на растянутой стороне.
   if (!diagram_.isEmpty()) {
     double peak = 0;
     for (const auto &p : diagram_) peak = std::max(peak, std::abs(p.value));
@@ -321,16 +412,19 @@ void FrameView::redraw() {
       if (a < 0 || b < 0 || a >= nodes_.size() || b >= nodes_.size()) { ++cursor; continue; }
       const QPointF start = screenPoint(a), end = screenPoint(b);
       const QPointF u = normalized(end - start);
-      const QPointF normal = useLocalAxesForDiagram_ &&
+      const QPointF oldNormal = useLocalAxesForDiagram_ &&
         rod < localAxisFromEnd_.size() && localAxisFromEnd_[rod]
         ? QPointF(u.y(), -u.x()) : QPointF(-u.y(), u.x());
+      const QPointF normal = diagramPositiveAlongLocalY_ ? -oldNormal : oldNormal;
       QPainterPath path;
+      QVector<DiagramHoverSample> hoverSamples;
       bool begun = false;
       QPointF first, last;
       while (cursor < diagram_.size() && static_cast<int>(diagram_[cursor].rod_index) == rod) {
         const auto &value = diagram_[cursor++];
         const QPointF base = start + (end - start) * value.t;
         const QPointF p = base + normal * value.value * factor;
+        hoverSamples.append({p, value.t, value.value});
         if (!begun) { path.moveTo(p); first = p; begun = true; }
         else path.lineTo(p);
         last = p;
@@ -345,8 +439,17 @@ void FrameView::redraw() {
         }
       }
       if (begun) {
-        auto *line = scene_.addPath(path, QPen(diagramColor_, 2));
-        line->setZValue(5);
+        const double length = std::hypot(nodes_[b].x()-nodes_[a].x(),
+                                         nodes_[b].y()-nodes_[a].y());
+        const bool reversed = rod < localAxisFromEnd_.size() && localAxisFromEnd_[rod];
+        auto *line = new DiagramCurveItem(path, std::move(hoverSamples),
+          rodNames_.value(rod), diagramTitle_, length, reversed, decimals_,
+          [this, rod](double t) {
+            return diagramValueProvider_ ? diagramValueProvider_(rod, t)
+              : std::numeric_limits<double>::quiet_NaN();
+          });
+        line->setPen(QPen(diagramColor_, 2));
+        scene_.addItem(line);
         scene_.addLine(QLineF(start, first), QPen(diagramColor_, 1.2));
         scene_.addLine(QLineF(end, last), QPen(diagramColor_, 1.2));
       }
@@ -363,14 +466,35 @@ void FrameView::redraw() {
         for (int h = 0; h < 4; ++h)
           scene_.addLine(QLineF(p + QPointF(-4,-15+h*10), p + QPointF(-13,-22+h*10)), QPen(blue));
       } else {
-        scene_.addPolygon(QPolygonF({p + QPointF(0, 8), p + QPointF(-13, 28),
-                                     p + QPointF(13, 28)}), QPen(blue, 2));
-        if (node.support == 3) {
-          for (double x : {-7.0, 7.0})
-            scene_.addEllipse(p.x()+x-3, p.y()+28, 6, 6, QPen(blue));
+        // МКЭ задаёт угол нормали в глобальных координатах (+Y вверх).
+        // Основание опоры находится со стороны, противоположной нормали.
+        const double angle = (node.support == 2 ? 90.0 : node.normal_deg)
+                             * std::acos(-1.0) / 180.0;
+        const QPointF away(-std::cos(angle), std::sin(angle));
+        const QPointF along(away.y(), -away.x());
+        const auto at = [p, away, along](double x, double y) {
+          return p + along * x + away * y;
+        };
+        const auto ground = [this, &at, &blue](double distance) {
+          scene_.addLine(QLineF(at(-17, distance), at(17, distance)), QPen(blue, 2));
+          for (double x : {-12.0, -6.0, 0.0, 6.0, 12.0})
+            scene_.addLine(QLineF(at(x, distance), at(x-5, distance+6)), QPen(blue));
+        };
+        if (node.support == 4) {
+          scene_.addLine(QLineF(at(-8, 5), at(8, 5)), QPen(blue, 3));
+          scene_.addLine(QLineF(at(-8, 5), at(-8, 13)), QPen(blue, 2));
+          scene_.addLine(QLineF(at(8, 5), at(8, 13)), QPen(blue, 2));
+          ground(15);
+        } else {
+          scene_.addPolygon(QPolygonF({at(0, 3), at(-11, 15), at(11, 15)}), QPen(blue, 2));
+          if (node.support == 3) {
+            for (double x : {-6.0, 6.0})
+              scene_.addEllipse(QRectF(at(x, 18) - QPointF(3, 3), QSizeF(6, 6)), QPen(blue));
+            ground(22);
+          } else {
+            ground(16);
+          }
         }
-        if (node.support == 4)
-          scene_.addLine(QLineF(p + QPointF(-17, 34), p + QPointF(17, 34)), QPen(blue,2));
       }
     }
     if (!diagramOnly_ && std::abs(node.fx) > 1e-10)
@@ -396,6 +520,7 @@ void FrameView::redraw() {
   }
   if (!diagramOnly_) for (const auto &motion : motions_) {
     if (static_cast<int>(motion.node) >= nodes_.size()) continue;
+    if (std::abs(motion.displacement) < 1e-10) continue;
     const QPointF p = screenPoint(motion.node);
     QPointF axis;
     if (motion.direction == 0) axis = QPointF(1,0);
@@ -404,12 +529,16 @@ void FrameView::redraw() {
       const double radians = motion.normal_deg * 3.141592653589793 / 180.0;
       axis = QPointF(std::cos(radians), -std::sin(radians));
     }
-    if (motion.direction == 2)
-      addLabel(p, QString("cφ=%1 %2").arg(motion.displacement)
-        .arg(motion.displacement >= 0 ? "↺" : "↻"), colors_.motions);
-    else
-      addArrow(p, p+axis*(motion.displacement >= 0 ? 34 : -34),
-        colors_.motions, QString("c=%1").arg(motion.displacement));
+    if (motion.direction == 2) {
+      addMoment(p, motion.displacement, colors_.motions, "cφ");
+    } else {
+      const QPointF direction = axis * (motion.displacement > 0 ? 1 : -1);
+      addArrow(p + direction*15, p + direction*62, colors_.motions, QString());
+      const QString component = motion.direction == 0 ? "cX" : motion.direction == 1 ? "cY" : "cN";
+      addLabel(p + direction*62,
+        QString("%1=%2").arg(component).arg(motion.displacement, 0, 'f', decimals_),
+        colors_.motions, QPointF(8, -24));
+    }
   }
   if (!diagramOnly_) for (const auto &r : temperatures_) {
     if (!r.has_temperature || static_cast<int>(r.index) >= rods_.size()) continue;

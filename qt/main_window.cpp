@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 static QString qs(const rust::String &s) {
   return QString::fromUtf8(s.data(), static_cast<qsizetype>(s.size()));
@@ -206,6 +207,15 @@ void MainWindow::setupUi() {
     layout->setContentsMargins(4, 4, 4, 4);
     layout->setSpacing(4);
     QWidget *manualControls = nullptr;
+    if (i == 3) {
+      auto *controls = new QHBoxLayout;
+      controls->addWidget(new QLabel(tr("Заданные смещения опор и реакции единичных систем")));
+      controls->addStretch();
+      auto *edit = new QPushButton(tr("Таблица смещений и искомая точка…"));
+      controls->addWidget(edit);
+      connect(edit, &QPushButton::clicked, this, [this] { motionEditor(); });
+      layout->addLayout(controls);
+    }
     if (i < 3 || i == 4) {
       auto *controlsWidget = new QWidget;
       auto *controls = new QHBoxLayout(controlsWidget);
@@ -278,7 +288,7 @@ void MainWindow::setupUi() {
       axisRodChoice_ = new QComboBox;
       axesControls->addWidget(axisRodChoice_, 1);
       auto *invertAxes = new QPushButton(tr("Развернуть X/Y"));
-      auto *resetAxes = new QPushButton(tr("Автоматически"));
+      auto *resetAxes = new QPushButton(tr("Сбросить инверсию"));
       axesControls->addWidget(invertAxes);
       axesControls->addWidget(resetAxes);
       axesLayout->addLayout(axesControls);
@@ -413,6 +423,7 @@ void MainWindow::refresh() {
 }
 void MainWindow::refreshAxisDescription() {
   const auto rods = mohr::document_rods(*document_);
+  const bool byEndpoints = mohr::document_settings(*document_).local_axis_mode == 0;
   if (axisRodChoice_->currentIndex() >= 0 && axisRodChoice_->currentIndex() < static_cast<int>(rods.size())) {
     const auto &rod = rods[axisRodChoice_->currentIndex()];
     const auto names = pointNames();
@@ -420,7 +431,9 @@ void MainWindow::refreshAxisDescription() {
     const auto to = rod.local_axis_from_end ? rod.start : rod.end;
     axisDescription_->setText(tr("Местная X: %1 → %2; местная Y — поворот X против часовой стрелки. %3")
       .arg(names.value(from), names.value(to),
-           rod.local_axis_inverted ? tr("Направление инвертировано вручную.") : tr("Автоматическое направление.")));
+           rod.local_axis_inverted ? tr("Направление инвертировано вручную.")
+                                   : byEndpoints ? tr("От начала стержня к концу.")
+                                                 : tr("Автоматически вправо/вверх.")));
   } else {
     axisDescription_->setText(tr("Добавьте стержень, чтобы задать местные оси."));
   }
@@ -475,11 +488,34 @@ void MainWindow::refreshScene() {
     view->setLocalAxisDirections(localAxes);
   }
   const QVector<mohr::CurvePointDto> noCurve;
+  const QStringList manualDiagramNames = {
+    "M", "N", "Q", "mₓ", "mᵧ", "mφ", "nₓ", "nᵧ", "nφ"};
+  const QStringList femDiagramNames = {"M", "N", "Q"};
   for (int i = 0; i < 8; ++i) {
     const auto &curve = i == 4 ? femCurve : i == 5 ? manualCurves[0]
       : i == 1 || i == 2 ? manualCurves[i] : noCurve;
-    views_[i]->setDiagram(curve, i == 4 ? "МКЭ" : "Эпюра",
+    const int manualField = i == 5 ? manualFields_[0]
+      : i == 1 || i == 2 ? manualFields_[i] : -1;
+    views_[i]->setDiagramPositiveAlongLocalY(
+      i == 4 ? femField_ == 1 || femField_ == 2
+             : manualField == 1 || manualField == 2 || manualField >= 6);
+    const QString diagramName = i == 4 ? femDiagramNames.value(femField_)
+                                       : manualDiagramNames.value(manualField);
+    views_[i]->setDiagram(curve, diagramName,
                           colors_.diagrams, displayDecimals_);
+    views_[i]->setDiagramValueProvider([this, i](int rod, double t) {
+      try {
+        if (i == 4 && femSolved_)
+          return mohr::document_fem_ordinate(*document_, femCase_, femField_, rod, t);
+        const int field = i == 5 ? manualFields_[0]
+          : i == 1 || i == 2 ? manualFields_[i] : -1;
+        if (field >= 0)
+          return mohr::document_manual_ordinate(*document_, field, rod, t);
+      } catch (const std::exception &) {
+        // Если схема сменилась во время наведения, показываем значение нарисованной линии.
+      }
+      return std::numeric_limits<double>::quiet_NaN();
+    });
     views_[i]->setShowValues(showValues_);
   }
   views_[0]->setLoads(loadedNodes, loadedRods);
@@ -489,6 +525,11 @@ void MainWindow::refreshScene() {
   views_[4]->setLoads(loadedNodes, loadedRods);
   views_[6]->setLoads(caseNodes, caseRods);
   views_[2]->setTemperatures(loadedRods);
+  auto supportNodes = loadedNodes;
+  auto supportRods = loadedRods;
+  for (auto &node : supportNodes) node.fx = node.fy = node.mz = 0.0;
+  for (auto &rod : supportRods) rod.qx = rod.qy = 0.0;
+  views_[3]->setLoads(supportNodes, supportRods);
   views_[3]->setMotions(motions);
   views_[6]->setPointLoads(femCase_ == 0 ? pointLoads : QVector<mohr::PointLoadDto>());
   views_[6]->setReactions(reactions, reactionActual_, displayDecimals_);
@@ -547,6 +588,11 @@ void MainWindow::refreshInspector() {
       auto *support = choice({tr("Нет"), tr("Заделка"), tr("Шарнирно неподвижная"),
                               tr("Шарнирно подвижная"), tr("Ползун")}, node.support);
       auto *normal = number(node.normal_deg, 2);
+      normal->setToolTip(tr("Нормаль к направлению свободного перемещения: 0° — вправо, 90° — вверх."));
+      normal->setEnabled(node.support == 3 || node.support == 4);
+      connect(support, &QComboBox::currentIndexChanged, normal, [normal](int kind) {
+        normal->setEnabled(kind == 3 || kind == 4);
+      });
       auto *fx = number(node.fx), *fy = number(node.fy), *mz = number(node.mz);
       inspectorForm_->addRow(tr("Точка"), id);
       inspectorForm_->addRow("X", x); inspectorForm_->addRow("Y", y);
@@ -757,7 +803,7 @@ void MainWindow::exportWord(bool fem) {
 void MainWindow::updateTitle() {
   const QString path = qs(mohr::document_path(*document_));
   setWindowTitle((path.isEmpty() ? tr("Новая схема") : QFileInfo(path).fileName()) +
-                 " — Mohr Frame 0.9.2");
+                 " — Mohr Frame 0.9.3");
 }
 void MainWindow::restoreUiSettings() {
   QSettings s;
@@ -896,6 +942,142 @@ void MainWindow::diagramEditor() {
 }
 
 void MainWindow::motionEditor() {
+  struct Row {
+    int node;
+    int direction;
+    double normal;
+    double displacement;
+    double rx;
+    double ry;
+    double rphi;
+    QString support;
+  };
+  const auto nodes = mohr::document_nodes(*document_);
+  const auto motions = mohr::document_motions(*document_);
+  QVector<Row> rows;
+  auto append = [&](int node, int direction, double normal, const QString &support) {
+    Row row{node, direction, normal, 0, 0, 0, 0, support};
+    for (const auto &motion : motions) {
+      if (static_cast<int>(motion.node) != node || motion.direction != direction) continue;
+      if (direction == 3 && std::abs(motion.normal_deg - normal) > 1e-9) continue;
+      row.displacement = motion.displacement;
+      row.rx = motion.rx; row.ry = motion.ry; row.rphi = motion.rphi;
+      break;
+    }
+    rows.append(row);
+  };
+  for (const auto &node : nodes) {
+    const int index = static_cast<int>(node.index);
+    switch (node.support) {
+      case 1:
+        append(index, 0, node.normal_deg, tr("Заделка"));
+        append(index, 1, node.normal_deg, tr("Заделка"));
+        append(index, 2, node.normal_deg, tr("Заделка"));
+        break;
+      case 2:
+        append(index, 0, node.normal_deg, tr("Неподвижный шарнир"));
+        append(index, 1, node.normal_deg, tr("Неподвижный шарнир"));
+        break;
+      case 3:
+      case 4: {
+        const double angle = node.normal_deg * std::acos(-1.0) / 180.0;
+        const int direction = std::abs(std::sin(angle)) < 1e-10 ? 0
+          : std::abs(std::cos(angle)) < 1e-10 ? 1 : 3;
+        const QString support = node.support == 3 ? tr("Подвижный шарнир")
+                                                   : tr("Скользящая заделка");
+        append(index, direction, node.normal_deg, support);
+        if (node.support == 4) append(index, 2, node.normal_deg, support);
+        break;
+      }
+      default: break;
+    }
+  }
+  for (const auto &motion : motions) {
+    const bool present = std::any_of(rows.begin(), rows.end(), [&](const Row &row) {
+      return row.node == static_cast<int>(motion.node) && row.direction == motion.direction;
+    });
+    if (!present) append(static_cast<int>(motion.node), motion.direction,
+                         motion.normal_deg, tr("Ручная связь"));
+  }
+
+  QDialog dialog(this);
+  dialog.setWindowTitle(tr("Таблица смещений опор"));
+  dialog.resize(970, 540);
+  QVBoxLayout layout(&dialog);
+  auto *targetRow = new QHBoxLayout;
+  targetRow->addWidget(new QLabel(tr("Искомая точка:")));
+  auto *target = choice(pointNames(), static_cast<int>(mohr::document_target_node(*document_)));
+  targetRow->addWidget(target, 1);
+  layout.addLayout(targetRow);
+  auto *hint = new QLabel(tr("cX: вправо; cY: вверх; cφ: против часовой стрелки. "
+                             "Для наклонной опоры cN задаётся вдоль нормали. "
+                             "Итог: −Σ Rᵢ·cᵢ."));
+  hint->setWordWrap(true);
+  layout.addWidget(hint);
+  auto *table = new QTableWidget(rows.size(), 7);
+  table->setHorizontalHeaderLabels({tr("Точка"), tr("Тип опоры"), tr("Связь"),
+    tr("Смещение c"), tr("R для ед. X"), tr("R для ед. Y"), tr("R для ед. φ")});
+  table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+  table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+  table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+  table->verticalHeader()->setVisible(false);
+  for (int i = 0; i < rows.size(); ++i) {
+    const auto &row = rows[i];
+    const QString direction = row.direction == 0 ? "X" : row.direction == 1 ? "Y"
+      : row.direction == 2 ? "φ" : QString("N (%1°)").arg(row.normal);
+    for (const auto &[column, value] : {
+      std::pair{0, qs(nodes[row.node].id)}, std::pair{1, row.support},
+      std::pair{2, direction}, std::pair{4, fmt(row.rx, displayDecimals_)},
+      std::pair{5, fmt(row.ry, displayDecimals_)},
+      std::pair{6, fmt(row.rphi, displayDecimals_)}}) {
+      auto *item = new QTableWidgetItem(value);
+      item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+      table->setItem(i, column, item);
+    }
+    table->setCellWidget(i, 3, number(row.displacement));
+  }
+  layout.addWidget(table, 1);
+  connect(target, &QComboBox::currentIndexChanged, table, [table] {
+    for (int row = 0; row < table->rowCount(); ++row)
+      for (int column = 4; column <= 6; ++column)
+        table->item(row, column)->setText("—");
+  });
+  auto *note = new QLabel(tr("Реакции будут рассчитаны для выбранной искомой точки по единичным "
+                             "системам МКЭ. Нужна геометрически неизменяемая рама; "
+                             "для статически неопределимой рамы задайте EA и EI."));
+  note->setWordWrap(true);
+  layout.addWidget(note);
+  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
+  auto *calculate = buttons->addButton(tr("Применить и рассчитать реакции"), QDialogButtonBox::AcceptRole);
+  calculate->setEnabled(!rows.isEmpty());
+  auto *manual = buttons->addButton(tr("Ручной ввод…"), QDialogButtonBox::ActionRole);
+  layout.addWidget(buttons);
+  connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+  connect(manual, &QPushButton::clicked, &dialog, [this, &dialog] {
+    dialog.reject();
+    manualMotionEditor();
+  });
+  connect(calculate, &QPushButton::clicked, &dialog, [this, rows, table, target, &dialog] {
+    try {
+      auto draft = mohr::clone_document(*document_);
+      mohr::document_set_target(*draft, target->currentIndex());
+      for (int i = 0; i < rows.size(); ++i) {
+        const auto &row = rows[i];
+        const double c = qobject_cast<QDoubleSpinBox*>(table->cellWidget(i, 3))->value();
+        mohr::document_set_support_motion(*draft, row.node, row.direction, row.normal, c,
+                                          row.rx, row.ry, row.rphi);
+      }
+      mohr::document_recalculate_kinematic_reactions(*draft);
+      document_ = std::move(draft);
+      femSolved_ = false;
+      refresh();
+      dialog.accept();
+    } catch (const std::exception &e) { showError(e.what()); }
+  });
+  dialog.exec();
+}
+
+void MainWindow::manualMotionEditor() {
   QDialog dialog(this); dialog.setWindowTitle(tr("Заданные перемещения опор"));
   QFormLayout form(&dialog);
   auto *node = choice(pointNames());
@@ -1018,6 +1200,17 @@ void MainWindow::settingsEditor() {
   calculationForm.addRow(rounding);
   sections->addTab(calculation, tr("Расчёт"));
 
+  auto *axes = new QWidget;
+  QFormLayout axesForm(axes);
+  auto *axisMode = choice({tr("От начальной точки к конечной"),
+                           tr("Автоматически вправо, для вертикали вверх")},
+                          current.local_axis_mode);
+  axesForm.addRow(tr("Местная X по умолчанию"), axisMode);
+  axesForm.addRow(new QLabel(tr("Местная Y — поворот X против часовой стрелки.\n"
+                                "Отдельный стержень можно развернуть на вкладке «Местные оси».\n"
+                                "Выбор сохраняется в файле проекта.")));
+  sections->addTab(axes, tr("Оси"));
+
   auto *fem = new QWidget;
   QFormLayout femForm(fem);
   femForm.addRow(new QLabel(tr("Единичные системы для искомой точки:")));
@@ -1062,6 +1255,7 @@ void MainWindow::settingsEditor() {
   mohr::document_set_effects(*document_, force->isChecked(), thermal->isChecked(),
                               kinematic->isChecked());
   mohr::document_set_rounding(*document_, rounding->isChecked(), displayDecimals_);
+  mohr::document_set_local_axis_mode(*document_, axisMode->currentIndex());
   mohr::document_set_unit_selection(*document_, unitX->isChecked(), unitY->isChecked(),
                                      unitPhi->isChecked());
   reportFlags_ = 0;

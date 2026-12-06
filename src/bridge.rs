@@ -16,9 +16,10 @@ use crate::{
         export_for_v050_for_path, load_project_from_path, save_fem_word_report_for_path,
         save_project_to_path, save_word_report_for_path, ProjectData,
     },
+    round_for_calculation,
     view_state::CanvasViewState,
-    Diagram, DiagramKind, EffectsSelection, FiberSide, Node, Ordinate, Point, PropertyPreset,
-    PropertyValue, Rigidity, Rod, StructuralModel, SupportDirection, SupportMotion,
+    Diagram, DiagramKind, EffectsSelection, FiberSide, LocalAxisMode, Node, Ordinate, Point,
+    PropertyPreset, PropertyValue, Rigidity, Rod, StructuralModel, SupportDirection, SupportMotion,
     TemperatureLoad, ThermalExpansion,
 };
 
@@ -116,6 +117,7 @@ pub mod ffi {
         unit_x: bool,
         unit_y: bool,
         unit_phi: bool,
+        local_axis_mode: u8,
     }
 
     struct PointLoadDto {
@@ -158,6 +160,7 @@ pub mod ffi {
             index: u32,
             inverted: bool,
         ) -> Result<()>;
+        fn document_set_local_axis_mode(document: &mut Document, mode: u8) -> Result<()>;
         fn document_properties(document: &Document, alpha: bool) -> Vec<PropertyDto>;
         fn document_replace_properties(
             document: &mut Document,
@@ -172,6 +175,19 @@ pub mod ffi {
         fn document_point_loads(document: &Document) -> Vec<PointLoadDto>;
         fn document_manual_curve(document: &Document, field: u8) -> Vec<CurvePointDto>;
         fn document_fem_curve(document: &Document, load_case: u8, field: u8) -> Vec<CurvePointDto>;
+        fn document_manual_ordinate(
+            document: &Document,
+            field: u8,
+            rod: u32,
+            t: f64,
+        ) -> Result<f64>;
+        fn document_fem_ordinate(
+            document: &Document,
+            load_case: u8,
+            field: u8,
+            rod: u32,
+            t: f64,
+        ) -> Result<f64>;
         fn document_reactions(document: &Document, load_case: u8) -> Vec<ReactionDto>;
         fn document_fem_details(document: &Document) -> String;
         fn document_results(document: &Document) -> Result<Vec<ResultLineDto>>;
@@ -274,6 +290,7 @@ pub mod ffi {
             node: u32,
             direction: u8,
         ) -> Result<()>;
+        fn document_recalculate_kinematic_reactions(document: &mut Document) -> Result<()>;
         fn document_set_effects(
             document: &mut Document,
             force: bool,
@@ -555,6 +572,10 @@ fn document_settings(document: &Document) -> ffi::SettingsDto {
         unit_x: document.data.fem.units.x,
         unit_y: document.data.fem.units.y,
         unit_phi: document.data.fem.units.rotation,
+        local_axis_mode: match document.data.model.local_axis_mode {
+            LocalAxisMode::EndpointOrder => 0,
+            LocalAxisMode::RightOrUp => 1,
+        },
     }
 }
 
@@ -647,6 +668,32 @@ fn document_manual_curve(document: &Document, field: u8) -> Vec<ffi::CurvePointD
         .collect()
 }
 
+fn document_manual_ordinate(
+    document: &Document,
+    field: u8,
+    rod: u32,
+    t: f64,
+) -> Result<f64, String> {
+    if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+        return Err("сечение вне стержня".into());
+    }
+    let rod = document
+        .data
+        .model
+        .rods
+        .get(rod as usize)
+        .ok_or("стержень не найден")?;
+    let diagram = selected_diagram(rod, field).ok_or("неизвестная эпюра")?;
+    let length = document.data.model.rod_length(rod)?;
+    let reverse = document.data.model.local_axis_starts_at_end(rod)?;
+    let sign = if reverse && matches!(field, 0 | 3 | 4 | 5) {
+        -1.0
+    } else {
+        1.0
+    };
+    Ok(sign * diagram.value_at(length, t))
+}
+
 fn fem_case(document: &Document, load_case: u8) -> Option<&crate::fem::LoadCaseResult> {
     let result = document.fem_result.as_ref()?;
     if load_case == 0 {
@@ -695,6 +742,34 @@ fn document_fem_curve(document: &Document, load_case: u8, field: u8) -> Vec<ffi:
             })
         })
         .collect()
+}
+
+fn document_fem_ordinate(
+    document: &Document,
+    load_case: u8,
+    field: u8,
+    rod: u32,
+    t: f64,
+) -> Result<f64, String> {
+    if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+        return Err("сечение вне стержня".into());
+    }
+    let case = fem_case(document, load_case).ok_or("система МКЭ не рассчитана")?;
+    let member = case.members.get(rod as usize).ok_or("стержень не найден")?;
+    let model_rod = document
+        .data
+        .model
+        .rods
+        .get(rod as usize)
+        .ok_or("стержень не найден")?;
+    let reverse = document.data.model.local_axis_starts_at_end(model_rod)?;
+    let section = member.at(member.length * if reverse { 1.0 - t } else { t });
+    match field {
+        0 => Ok(section.m),
+        1 => Ok(section.n),
+        2 => Ok(section.q),
+        _ => Err("неизвестная эпюра МКЭ".into()),
+    }
 }
 
 fn document_reactions(document: &Document, load_case: u8) -> Vec<ffi::ReactionDto> {
@@ -1051,6 +1126,19 @@ fn document_set_local_axis_inverted(
         .ok_or("стержень не найден")?;
     if rod.local_axis_inverted != inverted {
         rod.local_axis_inverted = inverted;
+        changed(document);
+    }
+    Ok(())
+}
+
+fn document_set_local_axis_mode(document: &mut Document, mode: u8) -> Result<(), String> {
+    let mode = match mode {
+        0 => LocalAxisMode::EndpointOrder,
+        1 => LocalAxisMode::RightOrUp,
+        _ => return Err("неизвестный режим местных осей".into()),
+    };
+    if document.data.model.local_axis_mode != mode {
+        document.data.model.local_axis_mode = mode;
         changed(document);
     }
     Ok(())
@@ -1549,6 +1637,33 @@ fn document_remove_support_motion(
     Ok(())
 }
 
+fn document_recalculate_kinematic_reactions(document: &mut Document) -> Result<(), String> {
+    let mut input = document.data.fem.clone();
+    input.reconcile(&document.data.model);
+    input.units.x = true;
+    input.units.y = true;
+    input.units.rotation = !document
+        .data
+        .model
+        .is_internal_hinge_node(document.data.model.target_node);
+    let result = input.solve(&document.data.model)?;
+    let mut updated = document.data.model.clone();
+    updated.supports = result.kinematic_supports(&updated, &input)?;
+    if document.data.calculation_rounding {
+        let decimals = Some(document.data.calculation_decimals);
+        for support in &mut updated.supports {
+            support.unit_x_reaction = round_for_calculation(support.unit_x_reaction, decimals);
+            support.unit_y_reaction = round_for_calculation(support.unit_y_reaction, decimals);
+            support.unit_rotation_reaction =
+                round_for_calculation(support.unit_rotation_reaction, decimals);
+        }
+    }
+    updated.validate()?;
+    document.data.model = updated;
+    changed(document);
+    Ok(())
+}
+
 fn document_set_effects(document: &mut Document, force: bool, thermal: bool, kinematic: bool) {
     document.data.effects = EffectsSelection {
         force,
@@ -1724,8 +1839,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hover_ordinate_uses_exact_parabola_between_rendered_samples() {
+        let mut document = new_document();
+        document_add_node(&mut document, "A", 0.0, 0.0).unwrap();
+        document_add_node(&mut document, "B", 4.0, 0.0).unwrap();
+        document_add_rod(&mut document, "AB", 0, 1).unwrap();
+        document_set_diagram(&mut document, 0, 0, 2, 0.0, 0.0, 100.0, true).unwrap();
+        let exact = document_manual_ordinate(&document, 0, 0, 0.013).unwrap();
+        assert!((exact - 800.0 * 0.013 * 0.987).abs() < 1e-10);
+        let curve = document_manual_curve(&document, 0);
+        let linear = curve[0].value + (curve[1].value - curve[0].value) * (0.013 / 0.025);
+        assert!((exact - linear).abs() > 0.1);
+        assert!(document_manual_ordinate(&document, 0, 0, 1.1).is_err());
+    }
+
+    #[test]
+    fn hover_ordinate_uses_fem_section_at_point_load_jump() {
+        let mut document = new_document();
+        document_add_node(&mut document, "A", 0.0, 0.0).unwrap();
+        document_add_node(&mut document, "B", 4.0, 0.0).unwrap();
+        document_add_rod(&mut document, "AB", 0, 1).unwrap();
+        document_set_fem_node(&mut document, 0, 1, 90.0, 0.0, 0.0, 0.0).unwrap();
+        document_add_point_load(&mut document, 0, 0.5, 0.0, -2.0, 0.0).unwrap();
+        document_solve_fem(&mut document).unwrap();
+        let left = document_fem_ordinate(&document, 0, 2, 0, 0.4999).unwrap();
+        let right = document_fem_ordinate(&document, 0, 2, 0, 0.5001).unwrap();
+        assert!(((right - left).abs() - 2.0).abs() < 1e-10);
+        assert!(document_fem_ordinate(&document, 0, 3, 0, 0.5).is_err());
+    }
+
+    #[test]
+    fn kinematic_reactions_follow_selected_target_without_transferring_diagrams() {
+        let mut document = new_document();
+        document_add_node(&mut document, "A", 0.0, 0.0).unwrap();
+        document_add_node(&mut document, "B", 2.0, 0.0).unwrap();
+        document_add_rod(&mut document, "AB", 0, 1).unwrap();
+        document_set_fem_node(&mut document, 0, 1, 90.0, 0.0, 0.0, 0.0).unwrap();
+        document_add_point_load(&mut document, 0, 0.5, 0.0, -2.0, 0.0).unwrap();
+        document.data.fem.units.rotation = false;
+        document_set_target(&mut document, 1).unwrap();
+        document_set_support_motion(&mut document, 0, 0, 90.0, 0.03, 0.0, 0.0, 0.0).unwrap();
+        document_recalculate_kinematic_reactions(&mut document).unwrap();
+
+        assert_eq!(document.data.model.supports.len(), 3);
+        assert!(!document.data.fem.units.rotation);
+        let horizontal = document
+            .data
+            .model
+            .supports
+            .iter()
+            .find(|support| support.direction == SupportDirection::Horizontal)
+            .unwrap();
+        assert_eq!(horizontal.displacement, 0.03);
+        assert!((horizontal.unit_x_reaction + 1.0).abs() < 1e-10);
+        assert_eq!(document.data.model.rods[0].load_diagram, Diagram::default());
+        let displacement =
+            calculate_kinematic_displacement_components_with_rounding(&document.data.model, None)
+                .unwrap();
+        assert!((displacement.horizontal.total - 0.03).abs() < 1e-10);
+    }
+
+    #[test]
+    fn axis_mode_setting_updates_all_rods_and_rejects_unknown_mode() {
+        let mut document = new_document();
+        document_add_node(&mut document, "A", 2.0, 0.0).unwrap();
+        document_add_node(&mut document, "B", 0.0, 0.0).unwrap();
+        document_add_rod(&mut document, "AB", 0, 1).unwrap();
+        assert_eq!(document_settings(&document).local_axis_mode, 0);
+        assert!(!document_rods(&document)[0].local_axis_from_end);
+
+        document_set_local_axis_mode(&mut document, 1).unwrap();
+        assert_eq!(document_settings(&document).local_axis_mode, 1);
+        assert!(document_rods(&document)[0].local_axis_from_end);
+        assert!(document_set_local_axis_mode(&mut document, 2).is_err());
+    }
+
+    #[test]
     fn manual_diagram_editor_uses_local_axis_for_reversed_rod() {
         let mut document = new_document();
+        document.data.model.local_axis_mode = LocalAxisMode::RightOrUp;
         document_add_node(&mut document, "A", 4.0, 0.0).unwrap();
         document_add_node(&mut document, "B", 0.0, 0.0).unwrap();
         document_add_rod(&mut document, "AB", 0, 1).unwrap();
