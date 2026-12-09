@@ -12,6 +12,8 @@
 #include <QElapsedTimer>
 #include <QFontMetricsF>
 #include <QPainter>
+#include <QBuffer>
+#include <QImage>
 #include <QPainterPathStroker>
 #include <QToolTip>
 #include <algorithm>
@@ -29,13 +31,14 @@ static QPointF normalized(QPointF p) {
 class DiagramValueItem final : public QGraphicsItem {
 public:
   DiagramValueItem(const QPointF &point, const QString &text, const QColor &color,
-                   const QPointF &outward)
+                   const QPointF &outward, bool report = false)
       : text_(text), color_(color) {
+    if (report) font_.setPointSize(16);
     setPos(point);
     setFlag(ItemIgnoresTransformations);
     setZValue(30);
     const QFontMetricsF metrics(font_);
-    baseline_ = outward * 42 + QPointF(-metrics.horizontalAdvance(text_) / 2,
+    baseline_ = outward * (report ? 52 : 42) + QPointF(-metrics.horizontalAdvance(text_) / 2,
                                         metrics.ascent() / 2);
     bounds_ = metrics.boundingRect(text_).translated(baseline_).adjusted(-2, -2, 2, 2);
   }
@@ -57,8 +60,9 @@ private:
 // измеряется в пикселях, поэтому при изменении масштаба подпись не «плавает».
 class DiagramNodeNameItem final : public QGraphicsItem {
 public:
-  DiagramNodeNameItem(const QPointF &point, QString text, const QColor &color)
+  DiagramNodeNameItem(const QPointF &point, QString text, const QColor &color, bool report)
       : text_(std::move(text)), color_(color) {
+    if (report) font_.setPointSize(16);
     setPos(point);
     setFlag(ItemIgnoresTransformations);
     setAcceptedMouseButtons(Qt::NoButton);
@@ -189,6 +193,10 @@ void FrameView::setTieRods(const QVector<bool> &ties) {
   tieRods_ = ties;
   if (!batching_) redraw();
 }
+void FrameView::setInactiveTieRods(const QVector<bool> &ties) {
+  inactiveTieRods_ = ties;
+  if (!batching_) redraw();
+}
 void FrameView::setDiagram(const QVector<mohr::CurvePointDto> &points, const QString &title,
                             const QColor &color, int decimals) {
   diagram_ = points; diagramTitle_ = title; diagramColor_ = color; decimals_ = decimals;
@@ -219,6 +227,10 @@ void FrameView::setDiagramHeight(double height) { diagramHeight_ = height; if (!
 void FrameView::setShowValues(bool visible) { showValues_ = visible; if (!batching_) redraw(); }
 void FrameView::setShowDimensions(bool visible) { showDimensions_ = visible; if (!batching_) redraw(); }
 void FrameView::setDiagramOnly(bool enabled) { diagramOnly_ = enabled; if (!batching_) redraw(); }
+void FrameView::setShowLoadsOnDiagram(bool enabled) {
+  showLoadsOnDiagram_ = enabled;
+  if (!batching_) redraw();
+}
 void FrameView::setLocalAxisDirections(const QVector<bool> &fromEnd) {
   localAxisFromEnd_ = fromEnd;
   if (!batching_) redraw();
@@ -245,6 +257,28 @@ void FrameView::setColors(const ViewColors &colors) {
   diagramColor_ = colors.diagrams;
   setBackgroundBrush(colors.canvas);
   if (!batching_) redraw();
+}
+void FrameView::setReportMode(bool enabled) {
+  reportMode_ = enabled;
+  if (!batching_) redraw();
+}
+QByteArray FrameView::renderReportPng() {
+  // Render the same QGraphicsScene used by the on-screen diagram. The report
+  // has a light paper palette, but positions and ordinate labels come from
+  // FrameView::redraw rather than a second diagram implementation.
+  QImage image(1500, 975, QImage::Format_RGB32);
+  image.fill(colors_.canvas);
+  QPainter painter(&image);
+  painter.setRenderHint(QPainter::Antialiasing);
+  painter.setRenderHint(QPainter::TextAntialiasing);
+  scene_.render(&painter, QRectF(0, 0, image.width(), image.height()),
+                scene_.sceneRect(), Qt::KeepAspectRatio);
+  painter.end();
+  QByteArray png;
+  QBuffer buffer(&png);
+  if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG"))
+    return {};
+  return png;
 }
 void FrameView::resetView() {
   fitPending_ = true; redraw();
@@ -298,11 +332,11 @@ void FrameView::addLabel(const QPointF &point, const QString &text, const QColor
 }
 void FrameView::addDiagramLabel(const QPointF &point, const QPointF &outward,
                                 const QString &text) {
-  scene_.addItem(new DiagramValueItem(point, text, diagramColor_, outward));
+  scene_.addItem(new DiagramValueItem(point, text, diagramColor_, outward, reportMode_));
 }
 void FrameView::addDiagramNodeName(const QPointF &point, const QString &text) {
   if (text.isEmpty()) return;
-  auto *item = new DiagramNodeNameItem(point, text, colors_.frame);
+  auto *item = new DiagramNodeNameItem(point, text, colors_.frame, reportMode_);
   scene_.addItem(item);
   const qreal width = item->textWidth(), height = item->textHeight();
   const QPointF positions[] = {
@@ -392,13 +426,15 @@ void FrameView::redraw() {
     if (a < 0 || b < 0 || a >= nodes_.size() || b >= nodes_.size()) continue;
     const QPointF start = screenPoint(a), end = screenPoint(b);
     const bool tie = i < tieRods_.size() && tieRods_[i];
-    QPen pen = tie ? QPen(colors_.secondary, 2.0, Qt::DashLine) : memberPen;
+    const bool inactiveTie = tie && i < inactiveTieRods_.size() && inactiveTieRods_[i];
+    QPen pen = inactiveTie ? QPen(colors_.dimensions, 1.7, Qt::DashLine)
+                           : tie ? QPen(colors_.secondary, 2.0, Qt::DashLine) : memberPen;
     pen.setCosmetic(true);
     auto *item = scene_.addLine(QLineF(start, end), pen);
     item->setFlag(QGraphicsItem::ItemIsSelectable);
     item->setData(0, true); item->setData(1, i);
     item->setZValue(3);
-    if (tie) {
+    if (tie && !inactiveTie) {
       const QPointF u = normalized(end-start);
       for (const QPointF &joint : {start+u*10, end-u*10}) {
         auto *ring = scene_.addEllipse(joint.x()-5, joint.y()-5, 10, 10,
@@ -406,8 +442,10 @@ void FrameView::redraw() {
         ring->setZValue(8);
       }
     }
-    if (!diagramOnly_ && !showLocalAxes_)
-      addLabel((start + end) / 2, rodNames_.value(i), colors_.secondary, QPointF(5, -27));
+    if ((!diagramOnly_ || inactiveTie) && !showLocalAxes_)
+      addLabel((start + end) / 2,
+        rodNames_.value(i) + (inactiveTie ? tr(" (снята)") : QString()),
+        inactiveTie ? colors_.dimensions : colors_.secondary, QPointF(5, -27));
     if (showDimensions_) {
       const QPointF unit = normalized(end-start);
       QPointF normal(-unit.y(), unit.x());
@@ -513,11 +551,11 @@ void FrameView::redraw() {
         last = p;
         const bool characteristic = std::abs(value.t) < 1e-9 ||
           std::abs(value.t - 0.5) < 1e-9 || std::abs(value.t - 1.0) < 1e-9;
-        if (showValues_ && characteristic) {
+        const double roundUnit = std::pow(10.0, decimals_);
+        const double rounded = std::round(value.value * roundUnit) / roundUnit;
+        if (showValues_ && characteristic && (!reportMode_ || rounded != 0.0)) {
           scene_.addEllipse(p.x()-2, p.y()-2, 4, 4, QPen(diagramColor_), QBrush(diagramColor_));
           const QPointF outward = value.value < 0 ? -normal : normal;
-          const double rounded = std::round(value.value * std::pow(10.0, decimals_)) /
-                                 std::pow(10.0, decimals_);
           addDiagramLabel(p, outward, QString::number(rounded, 'f', decimals_));
         }
       }
@@ -580,13 +618,13 @@ void FrameView::redraw() {
         }
       }
     }
-    if (!diagramOnly_ && std::abs(node.fx) > 1e-10)
+    if ((!diagramOnly_ || showLoadsOnDiagram_) && std::abs(node.fx) > 1e-10)
       addArrow(p - QPointF(node.fx > 0 ? 55 : -55, 0), p,
                loadColor, QString("Fx=%1").arg(node.fx));
-    if (!diagramOnly_ && std::abs(node.fy) > 1e-10)
+    if ((!diagramOnly_ || showLoadsOnDiagram_) && std::abs(node.fy) > 1e-10)
       addArrow(p + QPointF(0, node.fy > 0 ? 55 : -55), p,
                loadColor, QString("Fy=%1").arg(node.fy));
-    if (!diagramOnly_ && std::abs(node.mz) > 1e-10)
+    if ((!diagramOnly_ || showLoadsOnDiagram_) && std::abs(node.mz) > 1e-10)
       addMoment(p, node.mz, loadColor, "Mz");
   }
   if (!diagramOnly_) for (const auto &load : pointLoads_) {

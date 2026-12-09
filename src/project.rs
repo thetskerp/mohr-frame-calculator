@@ -1,4 +1,4 @@
-//! Хранение проектов, миграции формата и совместимый экспорт.
+//! Хранение проектов и миграции формата.
 
 use std::{
     fs::{self, File},
@@ -7,13 +7,14 @@ use std::{
 };
 
 use crate::{
-    fem::FemProject, Diagram, EffectsSelection, Node, Rigidity, StructuralModel, ThermalExpansion,
+    fem::FemProject, force_method::ForceMethodRequest, EffectsSelection, Rigidity, StructuralModel,
+    ThermalExpansion,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::view_state::CanvasViewState;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 11;
+pub const CURRENT_SCHEMA_VERSION: u32 = 13;
 const PROJECT_FORMAT_ID: &str = "mohr-frame-project";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,6 +34,8 @@ pub struct ProjectData {
     pub calculation_rounding: bool,
     #[serde(default = "default_calculation_decimals")]
     pub calculation_decimals: u8,
+    #[serde(default)]
+    pub force_method_request: Option<ForceMethodRequest>,
 }
 
 fn default_calculation_decimals() -> u8 {
@@ -77,7 +80,6 @@ pub struct ProjectPaths {
     pub directory: PathBuf,
     pub scheme: PathBuf,
     pub report: PathBuf,
-    pub legacy_export: PathBuf,
     pub backup: PathBuf,
 }
 
@@ -106,7 +108,7 @@ fn save_project_with_paths(paths: &ProjectPaths, data: &ProjectData) -> Result<P
         format: PROJECT_FORMAT_ID.into(),
         schema_version: CURRENT_SCHEMA_VERSION,
         created_with: env!("CARGO_PKG_VERSION").into(),
-        minimum_reader: "0.9.5".into(),
+        minimum_reader: "1.0.0-pre.1".into(),
         data: data.clone(),
     };
     let text = ron::ser::to_string_pretty(&file, ron::ser::PrettyConfig::default())
@@ -154,6 +156,25 @@ pub fn save_word_report_for_path(path: &Path, bytes: &[u8]) -> Result<PathBuf, S
     save_word_report_with_paths(&paths, bytes)
 }
 
+pub fn save_force_method_word_report_for_path(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let paths = project_paths_from_scheme(path)?;
+    fs::create_dir_all(&paths.directory).map_err(|error| {
+        format!(
+            "не удалось создать папку проекта {}: {error}",
+            paths.directory.display()
+        )
+    })?;
+    let name = project_name_from_path(&paths.scheme)?;
+    let destination = paths
+        .directory
+        .join(format!("{name}-force-method-report.docx"));
+    atomic_write(&destination, bytes)?;
+    Ok(destination)
+}
+
 pub fn save_fem_word_report(project_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     let paths = project_paths(project_name)?;
     save_fem_word_report_with_paths(&paths, bytes)
@@ -186,83 +207,6 @@ fn save_word_report_with_paths(paths: &ProjectPaths, bytes: &[u8]) -> Result<Pat
     })?;
     atomic_write(&paths.report, bytes)?;
     Ok(paths.report.clone())
-}
-
-/// Явный экспорт в старый формат. Поворот и состояние камеры
-/// сознательно опускаются, чтобы v0.5.0 гарантированно прочитала файл.
-pub fn export_for_v050(project_name: &str, data: &ProjectData) -> Result<PathBuf, String> {
-    let paths = project_paths(project_name)?;
-    export_for_v050_with_paths(&paths, data)
-}
-
-pub fn export_for_v050_for_path(path: &Path, data: &ProjectData) -> Result<PathBuf, String> {
-    let paths = project_paths_from_scheme(path)?;
-    export_for_v050_with_paths(&paths, data)
-}
-
-fn export_for_v050_with_paths(paths: &ProjectPaths, data: &ProjectData) -> Result<PathBuf, String> {
-    data.model.validate()?;
-    if data
-        .model
-        .rods
-        .iter()
-        .any(|rod| rod.release_start_moment || rod.release_end_moment || rod.is_tie)
-    {
-        return Err(
-            "экспорт v0.5.0 не поддерживает внутренние шарниры и затяжки; сохраните проект в текущем формате"
-                .into(),
-        );
-    }
-    let values = data
-        .model
-        .rods
-        .iter()
-        .map(|rod| data.model.rigidity_value(rod, data.rigidity))
-        .collect::<Result<Vec<_>, _>>()?;
-    let all_numeric = values.iter().all(|value| value.numeric);
-    let all_analytic = values.iter().all(|value| !value.numeric);
-    if !all_numeric && !all_analytic {
-        return Err("экспорт v0.5.0 не поддерживает смесь числовых и аналитических EI".into());
-    }
-    let legacy_rigidity = if all_numeric {
-        Rigidity::numeric(1.0)?
-    } else {
-        Rigidity::Symbolic
-    };
-    fs::create_dir_all(&paths.directory).map_err(|error| {
-        format!(
-            "не удалось создать папку проекта {}: {error}",
-            paths.directory.display()
-        )
-    })?;
-    let legacy = LegacyProjectExport {
-        format_version: 1,
-        model: LegacyModelExport {
-            nodes: &data.model.nodes,
-            rods: data
-                .model
-                .rods
-                .iter()
-                .zip(&values)
-                .map(|(rod, value)| {
-                    let mut legacy = LegacyRodExport::from(rod);
-                    legacy.rigidity_factor = if value.numeric {
-                        value.numeric_value().unwrap_or(1.0)
-                    } else {
-                        value.symbolic_factor
-                    };
-                    legacy
-                })
-                .collect(),
-            target_node: data.model.target_node,
-        },
-        rigidity: legacy_rigidity,
-        show_values: data.show_values,
-    };
-    let text = ron::ser::to_string_pretty(&legacy, ron::ser::PrettyConfig::default())
-        .map_err(|error| format!("не удалось подготовить совместимую копию: {error}"))?;
-    atomic_write(&paths.legacy_export, text.as_bytes())?;
-    Ok(paths.legacy_export.clone())
 }
 
 pub(crate) fn deserialize_project_text(text: &str) -> Result<(ProjectData, bool), String> {
@@ -312,6 +256,7 @@ pub(crate) fn deserialize_project_text(text: &str) -> Result<(ProjectData, bool)
             view_state: CanvasViewState::default(),
             calculation_rounding: false,
             calculation_decimals: 2,
+            force_method_request: None,
         };
         data.model
             .ensure_property_presets(data.rigidity, data.thermal_expansion);
@@ -320,50 +265,6 @@ pub(crate) fn deserialize_project_text(text: &str) -> Result<(ProjectData, bool)
     }
 
     Err("не удалось определить версию файла проекта".into())
-}
-
-#[derive(Serialize)]
-struct LegacyProjectExport<'a> {
-    format_version: u32,
-    model: LegacyModelExport<'a>,
-    rigidity: Rigidity,
-    show_values: bool,
-}
-
-#[derive(Serialize)]
-struct LegacyModelExport<'a> {
-    nodes: &'a [Node],
-    rods: Vec<LegacyRodExport<'a>>,
-    target_node: usize,
-}
-
-#[derive(Serialize)]
-struct LegacyRodExport<'a> {
-    id: &'a str,
-    start_node: usize,
-    end_node: usize,
-    rigidity_factor: f64,
-    normal_diagram: &'a Diagram,
-    shear_diagram: &'a Diagram,
-    load_diagram: &'a Diagram,
-    unit_x_diagram: &'a Diagram,
-    unit_y_diagram: &'a Diagram,
-}
-
-impl<'a> From<&'a crate::Rod> for LegacyRodExport<'a> {
-    fn from(rod: &'a crate::Rod) -> Self {
-        Self {
-            id: &rod.id,
-            start_node: rod.start_node,
-            end_node: rod.end_node,
-            rigidity_factor: rod.rigidity_factor,
-            normal_diagram: &rod.normal_diagram,
-            shear_diagram: &rod.shear_diagram,
-            load_diagram: &rod.load_diagram,
-            unit_x_diagram: &rod.unit_x_diagram,
-            unit_y_diagram: &rod.unit_y_diagram,
-        }
-    }
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -436,7 +337,6 @@ pub fn project_paths(project_name: &str) -> Result<ProjectPaths, String> {
     Ok(ProjectPaths {
         scheme: directory.join(format!("{name}.mohr.ron")),
         report: directory.join(format!("{name}-report.docx")),
-        legacy_export: directory.join(format!("{name}-for-v0.5.0.mohr.ron")),
         backup: directory
             .join("backups")
             .join(format!("{name}-previous.mohr.ron")),
@@ -456,7 +356,6 @@ pub fn project_paths_from_scheme(path: &Path) -> Result<ProjectPaths, String> {
     Ok(ProjectPaths {
         scheme: path.to_path_buf(),
         report: directory.join(format!("{name}-report.docx")),
-        legacy_export: directory.join(format!("{name}-for-v0.5.0.mohr.ron")),
         backup: directory
             .join("backups")
             .join(format!("{name}-previous.mohr.ron")),
@@ -506,7 +405,11 @@ pub fn project_root_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Diagram, Node, Point, SupportDirection, SupportMotion};
+    use crate::{
+        fem::SupportKind,
+        force_method::{ForceMethodRequest, HingeCut, SupportRelease},
+        Diagram, Node, Point, SupportDirection, SupportMotion,
+    };
 
     fn sample_data() -> ProjectData {
         ProjectData {
@@ -530,6 +433,7 @@ mod tests {
                     release_start_moment: false,
                     release_end_moment: false,
                     rigidity_preset_id: None,
+                    stiffness_preset_id: None,
                     thermal_preset_id: None,
                     rigidity_factor: 1.0,
                     section_height: 0.5,
@@ -548,6 +452,7 @@ mod tests {
                 target_node: 1,
                 local_axis_mode: crate::LocalAxisMode::EndpointOrder,
                 rigidity_presets: Vec::new(),
+                stiffness_presets: Vec::new(),
                 thermal_presets: Vec::new(),
                 supports: Vec::new(),
             },
@@ -559,7 +464,39 @@ mod tests {
             view_state: CanvasViewState::default(),
             calculation_rounding: false,
             calculation_decimals: 2,
+            force_method_request: None,
         }
+    }
+
+    #[test]
+    fn force_method_primary_choice_survives_project_roundtrip() {
+        let mut data = sample_data();
+        data.force_method_request = Some(ForceMethodRequest {
+            support_releases: vec![SupportRelease {
+                node_id: "A".into(),
+                primary_support: SupportKind::Pin,
+                primary_normal_deg: 90.0,
+            }],
+            hinge_cuts: vec![HingeCut {
+                node_id: "B".into(),
+                separated_rods: vec!["AB".into()],
+            }],
+            tie_releases: Vec::new(),
+            educational_rounding: true,
+            check_symmetry: true,
+            include_axial: false,
+        });
+        let file = ProjectFileV2 {
+            format: PROJECT_FORMAT_ID.into(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            created_with: "0.9.5".into(),
+            minimum_reader: "0.9.5".into(),
+            data: data.clone(),
+        };
+        let text = ron::ser::to_string(&file).unwrap();
+        let (restored, migrated) = deserialize_project_text(&text).unwrap();
+        assert!(!migrated);
+        assert_eq!(restored.force_method_request, data.force_method_request);
     }
 
     #[test]
@@ -624,7 +561,15 @@ mod tests {
                 ..crate::PropertyValue::default()
             },
         });
+        data.model.stiffness_presets.push(crate::StiffnessPreset {
+            id: 9,
+            name: "E, A, I".into(),
+            e: crate::PropertyValue::from_number(12_000.0),
+            area: 1600.0,
+            inertia: 213333.33,
+        });
         data.model.rods[0].rigidity_preset_id = Some(7);
+        data.model.rods[0].stiffness_preset_id = Some(9);
         data.model.rods[0].thermal_preset_id = Some(8);
         data.model.rods[0].local_axis_inverted = true;
         data.model.local_axis_mode = crate::LocalAxisMode::RightOrUp;
@@ -704,7 +649,7 @@ mod tests {
         let text = ron::ser::to_string(&file)
             .unwrap()
             .replace("calculation_rounding:false,", "")
-            .replace("calculation_decimals:2", "");
+            .replace("calculation_decimals:2,", "");
         assert!(!text.contains("calculation_rounding"));
         assert!(!text.contains("calculation_decimals"));
         let (loaded, migrated) = deserialize_project_text(&text).unwrap();
@@ -928,22 +873,23 @@ mod tests {
     }
 
     #[test]
-    fn legacy_export_omits_new_rotation_and_view_fields() {
-        let data = sample_data();
-        let legacy = LegacyProjectExport {
-            format_version: 1,
-            model: LegacyModelExport {
-                nodes: &data.model.nodes,
-                rods: data.model.rods.iter().map(LegacyRodExport::from).collect(),
-                target_node: data.model.target_node,
-            },
-            rigidity: data.rigidity,
-            show_values: data.show_values,
+    fn previous_schema_without_eai_fields_uses_legacy_stiffness() {
+        let file = ProjectFileV2 {
+            format: PROJECT_FORMAT_ID.into(),
+            schema_version: 12,
+            created_with: "1.0.0-pre.1".into(),
+            minimum_reader: "1.0.0-pre.1".into(),
+            data: sample_data(),
         };
-        let text = ron::ser::to_string(&legacy).unwrap();
-        assert!(!text.contains("unit_rotation_diagram"));
-        assert!(!text.contains("view_state"));
-        let (_, migrated) = deserialize_project_text(&text).unwrap();
+        let current = ron::ser::to_string(&file).unwrap();
+        assert!(current.contains("stiffness_presets:[]"));
+        assert!(current.contains("stiffness_preset_id:None"));
+        let text = current
+            .replace("stiffness_presets:[],", "")
+            .replace("stiffness_preset_id:None,", "");
+        let (loaded, migrated) = deserialize_project_text(&text).unwrap();
         assert!(migrated);
+        assert!(loaded.model.stiffness_presets.is_empty());
+        assert_eq!(loaded.model.rods[0].stiffness_preset_id, None);
     }
 }

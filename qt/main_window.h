@@ -8,11 +8,14 @@
 #include <QPointer>
 #include <QHash>
 #include <memory>
+#include <cstdint>
+#include <limits>
 
 class QTreeWidget;
 class QDockWidget;
 class QFormLayout;
 class QTabWidget;
+class QTableWidget;
 class QTextEdit;
 class QCheckBox;
 class QComboBox;
@@ -21,6 +24,8 @@ class QDoubleSpinBox;
 class QLineEdit;
 class QLabel;
 class QThread;
+class QPushButton;
+class QAction;
 
 class MainWindow final : public QMainWindow {
   Q_OBJECT
@@ -35,22 +40,29 @@ private:
   void refreshInspector();
   void refreshAxisDescription();
   void refreshResults();
+  void refreshCalculationUi();
   void selectObject(bool rod, int index);
   void newProject();
   void openProject();
   bool saveProject(bool choosePath);
-  void exportWord(bool fem);
+  void exportWord();
+  rust::Vec<mohr::ForceReportDiagramDto> forceReportDiagrams() const;
   void importProject(bool xlsx);
   void geometryEditor();
   void propertyEditor();
-  void diagramEditor();
+  void stiffnessEditor(int mode);
   void motionEditor();
   void manualMotionEditor();
   void settingsEditor();
-  void reportOptions();
   void solveFem();
   void solveFloor();
-  void transferFem();
+  void solveForceMethod();
+  bool collectForceMethodChoices(
+    rust::Vec<mohr::ForceSupportReleaseDto> &supports,
+    rust::Vec<mohr::ForceHingeCutDto> &hinges,
+    rust::Vec<std::uint32_t> &ties);
+  void refreshForceMethodChoices();
+  void refreshForceMethodViews();
   void showError(const QString &message);
   QString pathForSave();
   QVector<QPointF> points() const;
@@ -64,14 +76,46 @@ private:
   rust::Box<mohr::Document> document_;
   QTabWidget *tabs_ = nullptr;
   // 0..4 — основные страницы, 5 — ручные эпюры, 6 — схема МКЭ,
-  // 7 — местные оси, 8 — эпюры поэтажного расчёта.
-  FrameView *views_[9] = {};
+  // 7 — местные оси, 8 — поэтажные эпюры, 9..13 — метод сил.
+  FrameView *views_[14] = {};
   QTabWidget *manualSceneTabs_ = nullptr;
   QTabWidget *floorTabs_ = nullptr;
   FloorSchemeView *floorSchemeView_ = nullptr;
   QComboBox *floorSideChoice_ = nullptr;
   QComboBox *floorPinChoice_ = nullptr;
   QTabWidget *femSceneTabs_ = nullptr;
+  QTabWidget *forceMethodTabs_ = nullptr;
+  QTableWidget *forceSupportTable_ = nullptr;
+  QTableWidget *forceHingeTable_ = nullptr;
+  QTableWidget *forceTieTable_ = nullptr;
+  QCheckBox *forceEducational_ = nullptr;
+  QCheckBox *forceSymmetry_ = nullptr;
+  QCheckBox *forceAxial_ = nullptr;
+  QComboBox *forceUnitChoice_ = nullptr;
+  QComboBox *forceLoadDiagramChoice_ = nullptr;
+  QComboBox *forceDiagramChoice_ = nullptr;
+  QComboBox *forceFinalDiagramChoice_ = nullptr;
+  QTextEdit *forceEquations_ = nullptr;
+  QTextEdit *forceProducts_ = nullptr;
+  QTextEdit *forceChecks_ = nullptr;
+  QLabel *forceDegree_ = nullptr;
+  bool forceMethodSolved_ = false;
+  quint64 forceChoiceRevision_ = std::numeric_limits<quint64>::max();
+  QComboBox *femCaseChoice_ = nullptr;
+  QWidget *axisPage_ = nullptr;
+  QWidget *calcOptions_ = nullptr;
+  QWidget *femResultControls_ = nullptr;
+  QLabel *calcSummary_ = nullptr;
+  QPushButton *calcOptionsButton_ = nullptr;
+  QPushButton *exportButton_ = nullptr;
+  QAction *exportWordAction_ = nullptr;
+  QAction *floorAction_ = nullptr;
+  QCheckBox *unitX_ = nullptr;
+  QCheckBox *unitY_ = nullptr;
+  QCheckBox *unitPhi_ = nullptr;
+  QCheckBox *forceEffect_ = nullptr;
+  QCheckBox *thermalEffect_ = nullptr;
+  QCheckBox *kinematicEffect_ = nullptr;
   QComboBox *axisRodChoice_ = nullptr;
   QLabel *axisDescription_ = nullptr;
   QTreeWidget *tree_ = nullptr;
@@ -89,7 +133,6 @@ private:
   int themeIndex_ = 2;
   ViewColors colors_;
   bool customColors_ = false;
-  int reportFlags_ = 63;
   bool femSolved_ = false;
   int femField_ = 0;
   int floorField_ = 0;

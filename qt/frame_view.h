@@ -6,6 +6,7 @@
 #include <QColor>
 #include <QVector>
 #include <QString>
+#include <QByteArray>
 #include <functional>
 
 namespace mohr {
@@ -38,6 +39,7 @@ public:
                 const QVector<QPair<int, int>> &rods, const QStringList &rodNames);
   void setHingeNodes(const QVector<bool> &hinges);
   void setTieRods(const QVector<bool> &ties);
+  void setInactiveTieRods(const QVector<bool> &ties);
   void setDiagram(const QVector<mohr::CurvePointDto> &points, const QString &title,
                   const QColor &color, int decimals);
   void setDiagramValueProvider(std::function<double(int, double)> provider);
@@ -52,6 +54,7 @@ public:
   void setShowValues(bool visible);
   void setShowDimensions(bool visible);
   void setDiagramOnly(bool enabled);
+  void setShowLoadsOnDiagram(bool enabled);
   void setLocalAxisDirections(const QVector<bool> &fromEnd);
   void setShowLocalAxes(bool enabled);
   void setUseLocalAxesForDiagram(bool enabled);
@@ -64,6 +67,8 @@ public:
   double lastRedrawMs() const { return lastRedrawMs_; }
   void setZoom(double value);
   void setColors(const ViewColors &colors);
+  void setReportMode(bool enabled);
+  QByteArray renderReportPng();
 signals:
   void objectSelected(bool rod, int index);
 protected:
@@ -87,6 +92,7 @@ private:
   QStringList nodeNames_;
   QVector<bool> hingeNodes_;
   QVector<bool> tieRods_;
+  QVector<bool> inactiveTieRods_;
   QVector<QPair<int, int>> rods_;
   QVector<bool> localAxisFromEnd_;
   QStringList rodNames_;
@@ -106,6 +112,8 @@ private:
   bool showValues_ = true;
   bool showDimensions_ = false;
   bool diagramOnly_ = false;
+  bool reportMode_ = false;
+  bool showLoadsOnDiagram_ = false;
   bool showLocalAxes_ = false;
   bool useLocalAxesForDiagram_ = false;
   bool diagramPositiveAlongLocalY_ = false;

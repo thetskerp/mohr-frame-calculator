@@ -11,7 +11,9 @@ pub mod bridge;
 pub mod docx_report;
 pub mod fem;
 pub mod floor_scheme;
+pub mod force_method;
 pub mod import;
+pub mod piecewise;
 pub mod project;
 pub mod view_state;
 
@@ -103,6 +105,29 @@ pub struct PropertyPreset {
     pub id: u32,
     pub name: String,
     pub value: PropertyValue,
+}
+
+/// Набор материала и сечения. При аналитическом E общий множитель E₀
+/// остаётся неизвестным; A и I всегда задают геометрию численно.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StiffnessPreset {
+    pub id: u32,
+    pub name: String,
+    pub e: PropertyValue,
+    pub area: f64,
+    pub inertia: f64,
+}
+
+impl StiffnessPreset {
+    pub fn validate(&self) -> Result<(), String> {
+        self.e.validate()?;
+        for (name, value) in [("A", self.area), ("I", self.inertia)] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!("{name} должно быть положительным конечным числом"));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn preset_id_for_value(items: &mut Vec<PropertyPreset>, value: PropertyValue, prefix: &str) -> u32 {
@@ -561,6 +586,10 @@ pub struct Rod {
     pub release_end_moment: bool,
     #[serde(default)]
     pub rigidity_preset_id: Option<u32>,
+    /// Новый набор E, A, I. При его назначении старые EA/EI сохраняются,
+    /// но в расчёте используются значения, полученные из набора.
+    #[serde(default)]
+    pub stiffness_preset_id: Option<u32>,
     #[serde(default)]
     pub thermal_preset_id: Option<u32>,
     /// Коэффициент жесткости стержня относительно базового EI.
@@ -610,6 +639,7 @@ impl Rod {
             release_start_moment: false,
             release_end_moment: false,
             rigidity_preset_id: None,
+            stiffness_preset_id: None,
             thermal_preset_id: None,
             rigidity_factor: 1.0,
             section_height: 0.5,
@@ -806,6 +836,8 @@ pub struct StructuralModel {
     #[serde(default)]
     pub rigidity_presets: Vec<PropertyPreset>,
     #[serde(default)]
+    pub stiffness_presets: Vec<StiffnessPreset>,
+    #[serde(default)]
     pub thermal_presets: Vec<PropertyPreset>,
     #[serde(default)]
     pub supports: Vec<SupportMotion>,
@@ -820,12 +852,20 @@ pub enum DisplacementDirection {
 }
 
 impl StructuralModel {
-    /// Узел внутреннего шарнира: один из двух примыкающих стержней
-    /// не передаёт изгибающий момент.
+    /// Узел, в котором хотя бы один конец рамного стержня не передаёт момент.
     pub fn is_internal_hinge_node(&self, node: usize) -> bool {
         self.rods.iter().filter(|rod| !rod.is_tie).any(|rod| {
             (rod.start_node == node && rod.release_start_moment)
                 || (rod.end_node == node && rod.release_end_moment)
+        })
+    }
+
+    /// Есть ли у узла хотя бы один жёстко соединённый по повороту стержень.
+    /// Шарнирно присоединённые стержни передают силы, но не узловой момент.
+    pub fn has_rotational_connection(&self, node: usize) -> bool {
+        self.rods.iter().filter(|rod| !rod.is_tie).any(|rod| {
+            (rod.start_node == node && !rod.release_start_moment)
+                || (rod.end_node == node && !rod.release_end_moment)
         })
     }
 
@@ -840,26 +880,19 @@ impl StructuralModel {
             if !self.is_internal_hinge_node(index) {
                 continue;
             }
-            let releases = self
-                .rods
-                .iter()
-                .filter(|rod| !rod.is_tie)
-                .filter(|rod| {
-                    (rod.start_node == index && rod.release_start_moment)
-                        || (rod.end_node == index && rod.release_end_moment)
-                })
-                .count();
-            if incident != 2 || releases != 1 {
+            if incident < 2 {
                 return Err(format!(
-                    "в точке {} внутренний шарнир требует ровно два стержня и освобождение момента только у одного из них",
+                    "в точке {} внутренний шарнир требует не менее двух рамных стержней",
                     node.id
                 ));
             }
-            if self.supports.iter().any(|support| {
-                support.node == index && support.direction == SupportDirection::Rotation
-            }) {
+            if !self.has_rotational_connection(index)
+                && self.supports.iter().any(|support| {
+                    support.node == index && support.direction == SupportDirection::Rotation
+                })
+            {
                 return Err(format!(
-                    "в точке {} нельзя одновременно задать внутренний шарнир и опору по повороту",
+                    "в точке {} все стержни освобождены от момента: опору по повороту задать нельзя",
                     node.id
                 ));
             }
@@ -963,6 +996,26 @@ impl StructuralModel {
                     .validate()
                     .map_err(|error| format!("строка {kind} '{}': {error}", preset.name))?;
             }
+        }
+        for (index, preset) in self.stiffness_presets.iter().enumerate() {
+            if preset.name.trim().is_empty() {
+                return Err(format!("набор E/A/I {}: задайте название", index + 1));
+            }
+            if self.stiffness_presets[..index].iter().any(|previous| {
+                previous.id == preset.id
+                    || previous
+                        .name
+                        .trim()
+                        .eq_ignore_ascii_case(preset.name.trim())
+            }) {
+                return Err(format!(
+                    "набор E/A/I '{}': повторяется ID или название",
+                    preset.name
+                ));
+            }
+            preset
+                .validate()
+                .map_err(|error| format!("набор E/A/I '{}': {error}", preset.name))?;
         }
         for (index, node) in self.nodes.iter().enumerate() {
             if node.id.trim().is_empty() {
@@ -1068,6 +1121,12 @@ impl StructuralModel {
                     "стержень {}: выбранная жёсткость не найдена",
                     rod.id
                 ));
+            }
+            if rod
+                .stiffness_preset_id
+                .is_some_and(|id| !self.stiffness_presets.iter().any(|item| item.id == id))
+            {
+                return Err(format!("стержень {}: набор E/A/I не найден", rod.id));
             }
             if rod
                 .thermal_preset_id
@@ -1223,6 +1282,72 @@ impl StructuralModel {
             },
             Rigidity::Numeric(base) => PropertyValue::from_number(base * rod.rigidity_factor),
         })
+    }
+
+    /// Расчётное EI: численный набор задаёт полное значение, аналитический
+    /// коэффициент умножает базовое EI МКЭ, если оно задано. Без численной
+    /// базы остаётся коэффициент при общем неизвестном EI₀.
+    pub fn effective_member_ei(&self, rod: &Rod, fem_ei: f64) -> Result<(f64, bool), String> {
+        if let Some(preset) = self.stiffness_preset(rod)? {
+            return self.effective_stiffness_component(rod, preset, preset.inertia, "EI");
+        }
+        let property = self.rigidity_value(rod, Rigidity::Symbolic)?;
+        let value = if rod.rigidity_preset_id.is_some() && property.numeric {
+            (
+                property
+                    .numeric_value()
+                    .ok_or_else(|| format!("стержень {}: численное EI некорректно", rod.id))?,
+                true,
+            )
+        } else if fem_ei > 0.0 {
+            (fem_ei * property.symbolic_factor, true)
+        } else {
+            (property.symbolic_factor, false)
+        };
+        if !value.0.is_finite() || value.0 <= 0.0 {
+            return Err(format!("стержень {}: EI должно быть положительным", rod.id));
+        }
+        Ok(value)
+    }
+
+    pub fn effective_member_ea(&self, rod: &Rod, fem_ea: f64) -> Result<(f64, bool), String> {
+        if let Some(preset) = self.stiffness_preset(rod)? {
+            return self.effective_stiffness_component(rod, preset, preset.area, "EA");
+        }
+        if !fem_ea.is_finite() || fem_ea < 0.0 {
+            return Err(format!("стержень {}: EA некорректно", rod.id));
+        }
+        Ok((fem_ea, fem_ea > 0.0))
+    }
+
+    fn stiffness_preset(&self, rod: &Rod) -> Result<Option<&StiffnessPreset>, String> {
+        rod.stiffness_preset_id
+            .map(|id| {
+                self.stiffness_presets
+                    .iter()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| format!("стержень {}: набор E/A/I не найден", rod.id))
+            })
+            .transpose()
+    }
+
+    fn effective_stiffness_component(
+        &self,
+        rod: &Rod,
+        preset: &StiffnessPreset,
+        geometric: f64,
+        name: &str,
+    ) -> Result<(f64, bool), String> {
+        let e = if preset.e.numeric {
+            preset.e.numeric_value().ok_or("численное E некорректно")?
+        } else {
+            preset.e.symbolic_factor
+        };
+        let value = e * geometric;
+        if !value.is_finite() || value <= 0.0 {
+            return Err(format!("стержень {}: {name} некорректно", rod.id));
+        }
+        Ok((value, preset.e.numeric))
     }
 
     pub fn thermal_value(
@@ -1430,6 +1555,8 @@ pub struct CalculationResult {
     pub numerator: f64,
     pub numeric_part: f64,
     pub rigidity: Rigidity,
+    /// Общий символ для аналитических частей: EI у прежних наборов или E₀ у E/A/I.
+    pub symbolic_base: &'static str,
 }
 
 /// Два линейных перемещения и поворот выбранной точки.
@@ -1511,11 +1638,12 @@ impl CalculationResult {
     pub fn formatted_displacement(&self) -> String {
         match self.numeric_displacement() {
             Some(value) => format_number(value),
-            None => join_expression(
-                format_symbolic_displacement(self.numerator),
-                self.numeric_part,
-            ),
+            None => join_expression(self.formatted_symbolic_part(), self.numeric_part),
         }
+    }
+
+    pub fn formatted_symbolic_part(&self) -> String {
+        format_symbolic_displacement_with_base(self.numerator, self.symbolic_base)
     }
 
     /// Десятичное представление результата для одновременного показа с дробью.
@@ -1523,7 +1651,7 @@ impl CalculationResult {
         match self.numeric_displacement() {
             Some(value) => format_number(value),
             None => join_expression(
-                format!("{} / EI", format_number(self.numerator)),
+                format!("{} / {}", format_number(self.numerator), self.symbolic_base),
                 self.numeric_part,
             ),
         }
@@ -1543,13 +1671,17 @@ fn join_expression(symbolic: String, numeric: f64) -> String {
 /// Форматирует аналитический результат. Дроби, естественно возникающие из
 /// формул трапеций и Симпсона, сохраняются в шестых вместо десятичной записи.
 fn format_symbolic_displacement(value: f64) -> String {
+    format_symbolic_displacement_with_base(value, "EI")
+}
+
+fn format_symbolic_displacement_with_base(value: f64, base: &str) -> String {
     if let Some(integer) = nearly_integer(value) {
-        return format!("{integer} / EI");
+        return format!("{integer} / {base}");
     }
     if let Some(sixths) = nearly_integer(value * 6.0) {
-        return format!("{sixths} / 6EI");
+        return format!("{sixths} / 6{base}");
     }
-    format!("{} / EI", format_number(value))
+    format!("{} / {base}", format_number(value))
 }
 
 pub fn format_symbolic_force(value: f64) -> String {
@@ -1630,6 +1762,7 @@ pub fn calculate_displacement_with_rounding(
         numerator,
         numeric_part: 0.0,
         rigidity,
+        symbolic_base: "EI",
     })
 }
 
@@ -1654,12 +1787,43 @@ pub fn calculate_displacement_components_with_rounding(
         if model
             .rods
             .iter()
-            .any(|rod| rod.rigidity_preset_id.is_some())
+            .any(|rod| rod.rigidity_preset_id.is_some() || rod.stiffness_preset_id.is_some())
         {
+            let new_symbolic = model.rods.iter().any(|rod| {
+                rod.stiffness_preset_id.is_some_and(|id| {
+                    model
+                        .stiffness_presets
+                        .iter()
+                        .any(|preset| preset.id == id && !preset.e.numeric)
+                })
+            });
+            if new_symbolic
+                && model.rods.iter().any(|rod| {
+                    rod.stiffness_preset_id.is_none()
+                        && model
+                            .rigidity_value(rod, rigidity)
+                            .is_ok_and(|value| !value.numeric)
+                })
+            {
+                return Err("Нельзя сложить аналитические вклады с разными базами E₀ и EI; задайте численное отношение".into());
+            }
+            result.symbolic_base = if new_symbolic { "E₀" } else { "EI" };
             result.rigidity = Rigidity::Symbolic;
             result.numerator = 0.0;
             for (item, rod) in result.contributions.iter_mut().zip(&model.rods) {
-                let property = model.rigidity_value(rod, rigidity)?;
+                let property = if rod.stiffness_preset_id.is_some() {
+                    let (ei, numeric) = model.effective_member_ei(rod, 0.0)?;
+                    if numeric {
+                        PropertyValue::from_number(ei)
+                    } else {
+                        PropertyValue {
+                            symbolic_factor: ei,
+                            ..PropertyValue::default()
+                        }
+                    }
+                } else {
+                    model.rigidity_value(rod, rigidity)?
+                };
                 item.property = Some(property);
                 if property.numeric {
                     item.integral = item.raw_integral
@@ -2134,6 +2298,7 @@ mod tests {
             numerator: 310.0 / 6.0,
             numeric_part: 0.0,
             rigidity: Rigidity::Symbolic,
+            symbolic_base: "EI",
         };
         assert_eq!(result.formatted_displacement(), "310 / 6EI");
         assert_eq!(
@@ -2177,6 +2342,7 @@ mod tests {
                 release_start_moment: false,
                 release_end_moment: false,
                 rigidity_preset_id: None,
+                stiffness_preset_id: None,
                 thermal_preset_id: None,
                 rigidity_factor: 1.0,
                 section_height: 0.5,
@@ -2195,6 +2361,7 @@ mod tests {
             target_node: 1,
             local_axis_mode: LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
+            stiffness_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),
         };
@@ -2222,6 +2389,7 @@ mod tests {
             target_node: 1,
             local_axis_mode: LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
+            stiffness_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: vec![
                 SupportMotion {
@@ -2288,6 +2456,7 @@ mod tests {
             target_node: 0,
             local_axis_mode: LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
+            stiffness_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),
         };
@@ -2333,6 +2502,7 @@ mod tests {
             target_node: 1,
             local_axis_mode: LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
+            stiffness_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),
         };
@@ -2408,6 +2578,7 @@ mod tests {
                 release_start_moment: false,
                 release_end_moment: false,
                 rigidity_preset_id: None,
+                stiffness_preset_id: None,
                 thermal_preset_id: None,
                 rigidity_factor: 1.0,
                 section_height: 0.5,
@@ -2429,6 +2600,7 @@ mod tests {
             target_node: 1,
             local_axis_mode: LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
+            stiffness_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),
         };
@@ -2521,6 +2693,7 @@ mod tests {
             target_node: 2,
             local_axis_mode: LocalAxisMode::EndpointOrder,
             supports: vec![],
+            stiffness_presets: Vec::new(),
             rigidity_presets: vec![
                 PropertyPreset {
                     id: 1,

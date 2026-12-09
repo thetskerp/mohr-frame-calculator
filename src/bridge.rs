@@ -8,20 +8,26 @@ use crate::{
     calculate_displacement_components_with_rounding,
     calculate_kinematic_displacement_components_with_rounding,
     calculate_thermal_displacement_components_with_rounding,
-    docx_report::{build_fem_word_report, build_word_report_with_rounding, FemReportSections},
+    docx_report::{
+        build_fem_word_report, build_force_method_word_report_with_diagrams,
+        build_unified_word_report_with_force_method_and_diagrams, FemReportSections,
+        ForceReportDiagram,
+    },
     fem::{FemMember, FemNode, FemProject, FemResult, PointLoad, SupportKind, UnitComponent},
     floor_scheme::FloorScheme,
+    force_method::{self, ForceMethodRequest, ForceMethodResult, HingeCut, SupportRelease},
     import::{import_csv_directory, import_xlsx, ImportedModel},
     next_node_id,
     project::{
-        export_for_v050_for_path, load_project_from_path, save_fem_word_report_for_path,
-        save_project_to_path, save_word_report_for_path, ProjectData,
+        load_project_from_path, save_fem_word_report_for_path,
+        save_force_method_word_report_for_path, save_project_to_path, save_word_report_for_path,
+        ProjectData,
     },
     round_for_calculation,
     view_state::CanvasViewState,
     Diagram, DiagramKind, EffectsSelection, FiberSide, LocalAxisMode, Node, Ordinate, Point,
-    PropertyPreset, PropertyValue, Rigidity, Rod, StructuralModel, SupportDirection, SupportMotion,
-    TemperatureLoad, ThermalExpansion,
+    PropertyPreset, PropertyValue, Rigidity, Rod, StiffnessPreset, StructuralModel,
+    SupportDirection, SupportMotion, TemperatureLoad, ThermalExpansion,
 };
 
 #[cxx::bridge(namespace = "mohr")]
@@ -50,6 +56,7 @@ pub mod ffi {
         local_axis_from_end: bool,
         h: f64,
         ei_preset: i32,
+        stiffness_preset: i32,
         alpha_preset: i32,
         qx: f64,
         qy: f64,
@@ -108,6 +115,17 @@ pub mod ffi {
         exponent: i32,
     }
 
+    struct StiffnessPresetDto {
+        id: u32,
+        name: String,
+        numeric: bool,
+        factor: f64,
+        mantissa: f64,
+        exponent: i32,
+        area: f64,
+        inertia: f64,
+    }
+
     struct CurvePointDto {
         rod_index: u32,
         t: f64,
@@ -160,6 +178,30 @@ pub mod ffi {
         mz: f64,
     }
 
+    struct ForceSupportReleaseDto {
+        node_index: u32,
+        primary_support: i32,
+        normal_deg: f64,
+    }
+
+    struct ForceHingeCutDto {
+        node_index: u32,
+        separated_rods: Vec<u32>,
+    }
+
+    struct ForceMethodOptionsDto {
+        educational_rounding: bool,
+        check_symmetry: bool,
+        include_axial: bool,
+    }
+
+    struct ForceReportDiagramDto {
+        stage: u8,
+        unit_case: u32,
+        field: u8,
+        png: Vec<u8>,
+    }
+
     struct FloorSegmentDto {
         first_node: u32,
         last_node: u32,
@@ -202,6 +244,21 @@ pub mod ffi {
         ) -> Result<()>;
         fn document_set_local_axis_mode(document: &mut Document, mode: u8) -> Result<()>;
         fn document_properties(document: &Document, alpha: bool) -> Vec<PropertyDto>;
+        fn document_stiffness_presets(document: &Document) -> Vec<StiffnessPresetDto>;
+        fn document_replace_stiffness_presets(
+            document: &mut Document,
+            presets: Vec<StiffnessPresetDto>,
+        ) -> Result<()>;
+        fn document_replace_thermal_presets(
+            document: &mut Document,
+            presets: Vec<PropertyDto>,
+        ) -> Result<()>;
+        fn document_assign_stiffness_and_alpha(
+            document: &mut Document,
+            stiffness: Vec<i32>,
+            thermal: Vec<i32>,
+        ) -> Result<()>;
+        fn document_member_stiffness_display(document: &Document, index: u32) -> String;
         fn document_replace_properties(
             document: &mut Document,
             rigidity: Vec<PropertyDto>,
@@ -230,6 +287,49 @@ pub mod ffi {
         ) -> Result<f64>;
         fn document_reactions(document: &Document, load_case: u8) -> Vec<ReactionDto>;
         fn document_fem_details(document: &Document) -> String;
+        fn document_force_method_degree(document: &Document) -> String;
+        fn document_solve_force_method(
+            document: &mut Document,
+            supports: Vec<ForceSupportReleaseDto>,
+            hinges: Vec<ForceHingeCutDto>,
+            ties: Vec<u32>,
+            educational_rounding: bool,
+            check_symmetry: bool,
+            include_axial: bool,
+        ) -> Result<()>;
+        fn document_set_force_method_request(
+            document: &mut Document,
+            supports: Vec<ForceSupportReleaseDto>,
+            hinges: Vec<ForceHingeCutDto>,
+            ties: Vec<u32>,
+            educational_rounding: bool,
+            check_symmetry: bool,
+            include_axial: bool,
+        ) -> Result<()>;
+        fn document_force_method_saved_supports(document: &Document)
+            -> Vec<ForceSupportReleaseDto>;
+        fn document_force_method_saved_hinges(document: &Document) -> Vec<ForceHingeCutDto>;
+        fn document_force_method_saved_ties(document: &Document) -> Vec<u32>;
+        fn document_force_method_saved_options(document: &Document) -> ForceMethodOptionsDto;
+        fn document_force_method_nodes(document: &Document, unit_case: i32) -> Vec<NodeDto>;
+        fn document_force_method_rods(document: &Document) -> Vec<RodDto>;
+        fn document_force_method_units(document: &Document) -> Vec<String>;
+        fn document_force_method_curve(
+            document: &Document,
+            stage: u8,
+            unit_case: u32,
+            field: u8,
+        ) -> Vec<CurvePointDto>;
+        fn document_force_method_reactions(
+            document: &Document,
+            stage: u8,
+            unit_case: u32,
+        ) -> Vec<ReactionDto>;
+        fn document_force_method_details(document: &Document, section: u8) -> String;
+        fn document_export_force_method_word(
+            document: &Document,
+            diagrams: Vec<ForceReportDiagramDto>,
+        ) -> Result<String>;
         fn document_solve_floor(document: &mut Document) -> Result<()>;
         fn document_floor_segments(document: &Document) -> Vec<FloorSegmentDto>;
         fn document_floor_hinges(document: &Document) -> Vec<FloorHingeDto>;
@@ -352,9 +452,11 @@ pub mod ffi {
         fn document_solve_fem(document: &mut Document) -> Result<()>;
         fn document_transfer_fem(document: &mut Document) -> Result<()>;
         fn document_save(document: &mut Document, path: &str) -> Result<String>;
-        fn document_export_word(document: &Document) -> Result<String>;
+        fn document_export_word(
+            document: &Document,
+            diagrams: Vec<ForceReportDiagramDto>,
+        ) -> Result<String>;
         fn document_export_fem_word(document: &Document, section_flags: u8) -> Result<String>;
-        fn document_export_legacy(document: &Document) -> Result<String>;
         fn import_xlsx_draft(path: &str) -> Result<Box<ImportDraft>>;
         fn import_csv_draft(path: &str) -> Result<Box<ImportDraft>>;
         fn import_draft_summary(draft: &ImportDraft) -> String;
@@ -368,6 +470,7 @@ pub struct Document {
     data: ProjectData,
     path: Option<PathBuf>,
     fem_result: Option<FemResult>,
+    force_method_result: Option<ForceMethodResult>,
     floor_result: Option<FloorScheme>,
     revision: u64,
 }
@@ -387,6 +490,7 @@ fn blank_data() -> ProjectData {
         view_state: CanvasViewState::default(),
         calculation_rounding: false,
         calculation_decimals: 2,
+        force_method_request: None,
     }
 }
 
@@ -395,6 +499,7 @@ fn new_document() -> Box<Document> {
         data: blank_data(),
         path: None,
         fem_result: None,
+        force_method_result: None,
         floor_result: None,
         revision: 0,
     })
@@ -405,6 +510,7 @@ fn clone_document(document: &Document) -> Box<Document> {
         data: document.data.clone(),
         path: document.path.clone(),
         fem_result: document.fem_result.clone(),
+        force_method_result: document.force_method_result.clone(),
         floor_result: document.floor_result.clone(),
         revision: document.revision,
     })
@@ -416,6 +522,7 @@ fn load_document(path: &str) -> Result<Box<Document>, String> {
         data: loaded.data,
         path: Some(loaded.path),
         fem_result: None,
+        force_method_result: None,
         floor_result: None,
         revision: 0,
     }))
@@ -485,6 +592,7 @@ fn document_rods(document: &Document) -> Vec<ffi::RodDto> {
                     .unwrap_or(false),
                 h: rod.section_height,
                 ei_preset: rod.rigidity_preset_id.map_or(-1, |id| id as i32),
+                stiffness_preset: rod.stiffness_preset_id.map_or(-1, |id| id as i32),
                 alpha_preset: rod.thermal_preset_id.map_or(-1, |id| id as i32),
                 qx: fem.map_or(0.0, |fem| fem.qx),
                 qy: fem.map_or(0.0, |fem| fem.qy),
@@ -517,6 +625,177 @@ fn document_properties(document: &Document, alpha: bool) -> Vec<ffi::PropertyDto
         .collect()
 }
 
+fn document_stiffness_presets(document: &Document) -> Vec<ffi::StiffnessPresetDto> {
+    document
+        .data
+        .model
+        .stiffness_presets
+        .iter()
+        .map(|preset| ffi::StiffnessPresetDto {
+            id: preset.id,
+            name: preset.name.clone(),
+            numeric: preset.e.numeric,
+            factor: preset.e.symbolic_factor,
+            mantissa: preset.e.mantissa,
+            exponent: preset.e.exponent,
+            area: preset.area,
+            inertia: preset.inertia,
+        })
+        .collect()
+}
+
+fn convert_property_presets(items: Vec<ffi::PropertyDto>) -> Result<Vec<PropertyPreset>, String> {
+    items
+        .into_iter()
+        .map(|item| {
+            let value = PropertyValue {
+                numeric: item.numeric,
+                symbolic_factor: item.factor,
+                mantissa: item.mantissa,
+                exponent: item.exponent,
+            };
+            value.validate()?;
+            Ok(PropertyPreset {
+                id: item.id,
+                name: item.name,
+                value,
+            })
+        })
+        .collect()
+}
+
+fn validate_catalogue_edit(model: &StructuralModel) -> Result<(), String> {
+    if !model.rods.is_empty() {
+        return model.validate();
+    }
+    for (kind, presets) in [
+        ("EI", &model.rigidity_presets),
+        ("α", &model.thermal_presets),
+    ] {
+        for (index, preset) in presets.iter().enumerate() {
+            if preset.name.trim().is_empty()
+                || presets[..index].iter().any(|other| {
+                    other.id == preset.id
+                        || other.name.trim().eq_ignore_ascii_case(preset.name.trim())
+                })
+            {
+                return Err(format!(
+                    "повторяющийся или пустой набор {kind}: {}",
+                    preset.name
+                ));
+            }
+            preset.value.validate()?;
+        }
+    }
+    for (index, preset) in model.stiffness_presets.iter().enumerate() {
+        if preset.name.trim().is_empty()
+            || model.stiffness_presets[..index].iter().any(|other| {
+                other.id == preset.id || other.name.trim().eq_ignore_ascii_case(preset.name.trim())
+            })
+        {
+            return Err(format!(
+                "повторяющийся или пустой набор E/A/I: {}",
+                preset.name
+            ));
+        }
+        preset.validate()?;
+    }
+    Ok(())
+}
+
+fn document_replace_stiffness_presets(
+    document: &mut Document,
+    presets: Vec<ffi::StiffnessPresetDto>,
+) -> Result<(), String> {
+    let mut model = document.data.model.clone();
+    model.stiffness_presets = presets
+        .into_iter()
+        .map(|item| {
+            let preset = StiffnessPreset {
+                id: item.id,
+                name: item.name,
+                e: PropertyValue {
+                    numeric: item.numeric,
+                    symbolic_factor: item.factor,
+                    mantissa: item.mantissa,
+                    exponent: item.exponent,
+                },
+                area: item.area,
+                inertia: item.inertia,
+            };
+            preset.validate()?;
+            Ok(preset)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    validate_catalogue_edit(&model)?;
+    document.data.model = model;
+    changed(document);
+    Ok(())
+}
+
+fn document_replace_thermal_presets(
+    document: &mut Document,
+    presets: Vec<ffi::PropertyDto>,
+) -> Result<(), String> {
+    let mut model = document.data.model.clone();
+    model.thermal_presets = convert_property_presets(presets)?;
+    validate_catalogue_edit(&model)?;
+    document.data.model = model;
+    changed(document);
+    Ok(())
+}
+
+fn document_assign_stiffness_and_alpha(
+    document: &mut Document,
+    stiffness: Vec<i32>,
+    thermal: Vec<i32>,
+) -> Result<(), String> {
+    let mut model = document.data.model.clone();
+    if stiffness.len() != model.rods.len() || thermal.len() != model.rods.len() {
+        return Err("число назначений не совпадает с числом стержней".into());
+    }
+    for (index, rod) in model.rods.iter_mut().enumerate() {
+        rod.stiffness_preset_id = (stiffness[index] >= 0).then_some(stiffness[index] as u32);
+        rod.thermal_preset_id = (thermal[index] >= 0).then_some(thermal[index] as u32);
+    }
+    model.validate()?;
+    document.data.model = model;
+    changed(document);
+    Ok(())
+}
+
+fn document_member_stiffness_display(document: &Document, index: u32) -> String {
+    let Some(rod) = document.data.model.rods.get(index as usize) else {
+        return "стержень не найден".into();
+    };
+    if rod.is_tie {
+        return "идеальная нерастяжимая затяжка".into();
+    }
+    let fem = document.data.fem.members.get(index as usize);
+    let ea = document
+        .data
+        .model
+        .effective_member_ea(rod, fem.map_or(0.0, |item| item.ea));
+    let ei = document
+        .data
+        .model
+        .effective_member_ei(rod, fem.map_or(0.0, |item| item.ei));
+    match (ea, ei) {
+        (Ok((ea, ea_numeric)), Ok((ei, ei_numeric))) => {
+            let ea_symbol = if ea_numeric { "" } else { "·E₀" };
+            let ei_symbol = if ei_numeric {
+                ""
+            } else if rod.stiffness_preset_id.is_some() {
+                "·E₀"
+            } else {
+                "·EI₀"
+            };
+            format!("EA={ea:.2}{ea_symbol}; EI={ei:.2}{ei_symbol}")
+        }
+        (Err(error), _) | (_, Err(error)) => error,
+    }
+}
+
 fn document_replace_properties(
     document: &mut Document,
     rigidity: Vec<ffi::PropertyDto>,
@@ -528,27 +807,8 @@ fn document_replace_properties(
     if ei_assignments.len() != model.rods.len() || alpha_assignments.len() != model.rods.len() {
         return Err("число назначений не совпадает с числом стержней".into());
     }
-    let convert = |items: Vec<ffi::PropertyDto>| -> Result<Vec<PropertyPreset>, String> {
-        items
-            .into_iter()
-            .map(|item| {
-                let value = PropertyValue {
-                    numeric: item.numeric,
-                    symbolic_factor: item.factor,
-                    mantissa: item.mantissa,
-                    exponent: item.exponent,
-                };
-                value.validate()?;
-                Ok(PropertyPreset {
-                    id: item.id,
-                    name: item.name,
-                    value,
-                })
-            })
-            .collect()
-    };
-    model.rigidity_presets = convert(rigidity)?;
-    model.thermal_presets = convert(thermal)?;
+    model.rigidity_presets = convert_property_presets(rigidity)?;
+    model.thermal_presets = convert_property_presets(thermal)?;
     for (index, rod) in model.rods.iter_mut().enumerate() {
         rod.rigidity_preset_id =
             (ei_assignments[index] >= 0).then_some(ei_assignments[index] as u32);
@@ -902,6 +1162,566 @@ fn document_fem_details(document: &Document) -> String {
     text
 }
 
+fn document_force_method_degree(document: &Document) -> String {
+    match force_method::redundancy_count(&document.data.model, &document.data.fem) {
+        Ok(count) if count > 0 => {
+            format!("Лишних связей: {count}. Выберите {count} заменяющих усилий.")
+        }
+        Ok(0) => "Схема статически определима: лишних связей нет.".into(),
+        Ok(count) => format!(
+            "Недостающих связей: {}. Проверьте устойчивость схемы.",
+            -count
+        ),
+        Err(error) => error,
+    }
+}
+
+fn force_method_request_from_dtos(
+    document: &Document,
+    supports: Vec<ffi::ForceSupportReleaseDto>,
+    hinges: Vec<ffi::ForceHingeCutDto>,
+    ties: Vec<u32>,
+    educational_rounding: bool,
+    check_symmetry: bool,
+    include_axial: bool,
+) -> Result<ForceMethodRequest, String> {
+    let support_releases = supports
+        .into_iter()
+        .map(|release| {
+            let node_id = document
+                .data
+                .model
+                .nodes
+                .get(release.node_index as usize)
+                .ok_or("Не найдена опора основной системы")?
+                .id
+                .clone();
+            Ok(SupportRelease {
+                node_id,
+                primary_support: support_from_code(release.primary_support)?,
+                primary_normal_deg: release.normal_deg,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let hinge_cuts = hinges
+        .into_iter()
+        .map(|cut| {
+            let node_id = document
+                .data
+                .model
+                .nodes
+                .get(cut.node_index as usize)
+                .ok_or("Не найден разрезаемый шарнир")?
+                .id
+                .clone();
+            let separated_rods = cut
+                .separated_rods
+                .into_iter()
+                .map(|index| {
+                    document
+                        .data
+                        .model
+                        .rods
+                        .get(index as usize)
+                        .map(|rod| rod.id.clone())
+                        .ok_or_else(|| format!("Не найден стержень {index}"))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(HingeCut {
+                node_id,
+                separated_rods,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let request = ForceMethodRequest {
+        support_releases,
+        hinge_cuts,
+        tie_releases: ties
+            .into_iter()
+            .map(|index| {
+                document
+                    .data
+                    .model
+                    .rods
+                    .get(index as usize)
+                    .filter(|rod| rod.is_tie)
+                    .map(|rod| rod.id.clone())
+                    .ok_or_else(|| format!("Затяжка с индексом {index} не найдена"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        educational_rounding,
+        check_symmetry,
+        include_axial,
+    };
+    Ok(request)
+}
+
+fn document_set_force_method_request(
+    document: &mut Document,
+    supports: Vec<ffi::ForceSupportReleaseDto>,
+    hinges: Vec<ffi::ForceHingeCutDto>,
+    ties: Vec<u32>,
+    educational_rounding: bool,
+    check_symmetry: bool,
+    include_axial: bool,
+) -> Result<(), String> {
+    let request = force_method_request_from_dtos(
+        document,
+        supports,
+        hinges,
+        ties,
+        educational_rounding,
+        check_symmetry,
+        include_axial,
+    )?;
+    if document.data.force_method_request.as_ref() != Some(&request) {
+        document.force_method_result = None;
+    }
+    document.data.force_method_request = Some(request);
+    Ok(())
+}
+
+fn document_solve_force_method(
+    document: &mut Document,
+    supports: Vec<ffi::ForceSupportReleaseDto>,
+    hinges: Vec<ffi::ForceHingeCutDto>,
+    ties: Vec<u32>,
+    educational_rounding: bool,
+    check_symmetry: bool,
+    include_axial: bool,
+) -> Result<(), String> {
+    document_set_force_method_request(
+        document,
+        supports,
+        hinges,
+        ties,
+        educational_rounding,
+        check_symmetry,
+        include_axial,
+    )?;
+    document.data.fem.reconcile(&document.data.model);
+    let request = document
+        .data
+        .force_method_request
+        .as_ref()
+        .ok_or("не выбрана основная система")?;
+    document.force_method_result = Some(force_method::calculate(
+        &document.data.model,
+        &document.data.fem,
+        request,
+    )?);
+    Ok(())
+}
+
+fn document_force_method_saved_supports(document: &Document) -> Vec<ffi::ForceSupportReleaseDto> {
+    document
+        .data
+        .force_method_request
+        .as_ref()
+        .map_or_else(Vec::new, |request| {
+            request
+                .support_releases
+                .iter()
+                .filter_map(|release| {
+                    document
+                        .data
+                        .model
+                        .nodes
+                        .iter()
+                        .position(|node| node.id == release.node_id)
+                        .map(|index| ffi::ForceSupportReleaseDto {
+                            node_index: index as u32,
+                            primary_support: support_code(release.primary_support),
+                            normal_deg: release.primary_normal_deg,
+                        })
+                })
+                .collect()
+        })
+}
+
+fn document_force_method_saved_hinges(document: &Document) -> Vec<ffi::ForceHingeCutDto> {
+    document
+        .data
+        .force_method_request
+        .as_ref()
+        .map_or_else(Vec::new, |request| {
+            request
+                .hinge_cuts
+                .iter()
+                .filter_map(|cut| {
+                    let node_index = document
+                        .data
+                        .model
+                        .nodes
+                        .iter()
+                        .position(|node| node.id == cut.node_id)?;
+                    let separated_rods = cut
+                        .separated_rods
+                        .iter()
+                        .filter_map(|id| {
+                            document
+                                .data
+                                .model
+                                .rods
+                                .iter()
+                                .position(|rod| rod.id == *id)
+                                .map(|index| index as u32)
+                        })
+                        .collect();
+                    Some(ffi::ForceHingeCutDto {
+                        node_index: node_index as u32,
+                        separated_rods,
+                    })
+                })
+                .collect()
+        })
+}
+
+fn document_force_method_saved_ties(document: &Document) -> Vec<u32> {
+    document
+        .data
+        .force_method_request
+        .as_ref()
+        .map_or_else(Vec::new, |request| {
+            request
+                .tie_releases
+                .iter()
+                .filter_map(|id| {
+                    document
+                        .data
+                        .model
+                        .rods
+                        .iter()
+                        .position(|rod| rod.is_tie && rod.id == *id)
+                        .map(|index| index as u32)
+                })
+                .collect()
+        })
+}
+
+fn document_force_method_saved_options(document: &Document) -> ffi::ForceMethodOptionsDto {
+    let request = document.data.force_method_request.as_ref();
+    ffi::ForceMethodOptionsDto {
+        educational_rounding: request.is_some_and(|request| request.educational_rounding),
+        check_symmetry: request.is_some_and(|request| request.check_symmetry),
+        include_axial: request.is_some_and(|request| request.include_axial),
+    }
+}
+
+fn document_force_method_nodes(document: &Document, unit_case: i32) -> Vec<ffi::NodeDto> {
+    let Some(result) = &document.force_method_result else {
+        return document_nodes(document);
+    };
+    result
+        .primary_model
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            let source = &result.primary_input.nodes[index];
+            let mut load = [source.fx, source.fy, source.mz];
+            if unit_case >= 0 {
+                load = [0.0; 3];
+                if let Some(action) = result.actions.get(unit_case as usize) {
+                    for applied in &action.applied {
+                        if applied.node == index {
+                            load[0] += applied.fx;
+                            load[1] += applied.fy;
+                            load[2] += applied.mz;
+                        }
+                    }
+                }
+            } else if unit_case == -1 {
+                load = [0.0; 3];
+            }
+            ffi::NodeDto {
+                index: index as u32,
+                id: node.id.clone(),
+                x: node.position.x,
+                y: node.position.y,
+                support: support_code(source.support),
+                normal_deg: source.normal_deg,
+                fx: load[0],
+                fy: load[1],
+                mz: load[2],
+            }
+        })
+        .collect()
+}
+
+fn document_force_method_rods(document: &Document) -> Vec<ffi::RodDto> {
+    let Some(result) = &document.force_method_result else {
+        return document_rods(document);
+    };
+    result
+        .primary_model
+        .rods
+        .iter()
+        .enumerate()
+        .map(|(index, rod)| {
+            let member = &result.primary_input.members[index];
+            ffi::RodDto {
+                index: index as u32,
+                id: rod.id.clone(),
+                start: rod.start_node as u32,
+                end: rod.end_node as u32,
+                hinge_start: rod.release_start_moment,
+                hinge_end: rod.release_end_moment,
+                is_tie: rod.is_tie,
+                local_axis_inverted: rod.local_axis_inverted,
+                local_axis_from_end: result
+                    .primary_model
+                    .local_axis_starts_at_end(rod)
+                    .unwrap_or(false),
+                h: rod.section_height,
+                ei_preset: rod.rigidity_preset_id.map_or(-1, |id| id as i32),
+                stiffness_preset: rod.stiffness_preset_id.map_or(-1, |id| id as i32),
+                alpha_preset: rod.thermal_preset_id.map_or(-1, |id| id as i32),
+                qx: member.qx,
+                qy: member.qy,
+                ea: member.ea,
+                ei: member.ei,
+                has_temperature: rod.temperature.is_some(),
+                t_upper: rod.temperature.map_or(0.0, |value| value.upper_or_left),
+                t_lower: rod.temperature.map_or(0.0, |value| value.lower_or_right),
+            }
+        })
+        .collect()
+}
+
+fn document_force_method_units(document: &Document) -> Vec<String> {
+    document
+        .force_method_result
+        .as_ref()
+        .map_or_else(Vec::new, |result| {
+            result
+                .actions
+                .iter()
+                .map(|action| action.label.clone())
+                .collect()
+        })
+}
+
+fn force_method_case(
+    result: &ForceMethodResult,
+    stage: u8,
+    unit_case: u32,
+) -> Option<&crate::fem::LoadCaseResult> {
+    match stage {
+        0 => Some(&result.primary_actual),
+        1 => result.unit_cases.get(unit_case as usize),
+        2 => Some(&result.final_case),
+        _ => None,
+    }
+}
+
+fn document_force_method_curve(
+    document: &Document,
+    stage: u8,
+    unit_case: u32,
+    field: u8,
+) -> Vec<ffi::CurvePointDto> {
+    let Some(result) = &document.force_method_result else {
+        return Vec::new();
+    };
+    let Some(case) = force_method_case(result, stage, unit_case) else {
+        return Vec::new();
+    };
+    case.members
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| stage == 2 || !result.released_tie_rods.contains(index))
+        .flat_map(|(index, member)| {
+            let reversed = result
+                .primary_model
+                .rods
+                .get(index)
+                .and_then(|rod| result.primary_model.local_axis_starts_at_end(rod).ok())
+                .unwrap_or(false);
+            let mut positions = (0..=80)
+                .map(|sample| (sample as f64 / 80.0, 1_u8))
+                .collect::<Vec<_>>();
+            for load in &member.point_loads_local {
+                let t = if reversed { 1.0 - load.xi } else { load.xi };
+                if t > 0.0 && t < 1.0 {
+                    positions.push((t, 0));
+                    positions.push((t, 2));
+                }
+            }
+            positions.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            positions.into_iter().map(move |(t, side)| {
+                let x = member.length * if reversed { 1.0 - t } else { t };
+                let sample_x = if side == 0 {
+                    (x - if reversed { -1.0 } else { 1.0 } * 1e-8 * member.length)
+                        .clamp(0.0, member.length)
+                } else {
+                    x
+                };
+                let section = member.at(sample_x);
+                ffi::CurvePointDto {
+                    rod_index: index as u32,
+                    t,
+                    value: match field {
+                        1 => section.n,
+                        2 => section.q,
+                        _ => section.m,
+                    },
+                }
+            })
+        })
+        .collect()
+}
+
+fn document_force_method_reactions(
+    document: &Document,
+    stage: u8,
+    unit_case: u32,
+) -> Vec<ffi::ReactionDto> {
+    let Some(result) = &document.force_method_result else {
+        return Vec::new();
+    };
+    let Some(case) = force_method_case(result, stage, unit_case) else {
+        return Vec::new();
+    };
+    case.reactions
+        .iter()
+        .enumerate()
+        .map(|(index, [x, y, mz])| ffi::ReactionDto {
+            node_index: index as u32,
+            x: *x,
+            y: *y,
+            mz: *mz,
+        })
+        .collect()
+}
+
+fn document_force_method_details(document: &Document, section: u8) -> String {
+    let Some(result) = &document.force_method_result else {
+        return "Расчёт методом сил ещё не выполнен".into();
+    };
+    let fmt = |value: f64| {
+        if result.educational_rounding {
+            format!("{value:.2}")
+        } else {
+            crate::format_number(value)
+        }
+    };
+    match section {
+        1 => {
+            let mut text = String::from("EI, принятые в методе сил:\n");
+            for (index, rod) in document.data.model.rods.iter().enumerate() {
+                if rod.is_tie { continue; }
+                if let Ok((ei, numeric)) = force_method::effective_ei(
+                    &document.data.model, &document.data.fem, index,
+                ) {
+                    let source = if rod.stiffness_preset_id.is_some() {
+                        "набор E/A/I"
+                    } else if rod.rigidity_preset_id.is_some() {
+                        let preset = document.data.model.rigidity_value(
+                            rod, crate::Rigidity::Symbolic,
+                        ).ok();
+                        if preset.is_some_and(|value| value.numeric) { "численный набор EI" }
+                        else if document.data.fem.members[index].ei > 0.0 {
+                            "коэффициент набора × базовое EI"
+                        } else { "аналитический набор EI" }
+                    } else if document.data.fem.members[index].ei > 0.0 {
+                        "EI МКЭ"
+                    } else {
+                        "коэффициент стержня"
+                    };
+                    text.push_str(&format!("{}: {}{} ({})\n", rod.id, fmt(ei),
+                        if numeric { "" } else if rod.stiffness_preset_id.is_some() { "·E₀" } else { "·EI₀" }, source));
+                }
+            }
+            text.push('\n');
+            for (index, equation) in result.equations.iter().enumerate() {
+                text.push_str(&format!("Уравнение {}: ", index + 1));
+                for (column, value) in equation.coefficients.iter().enumerate() {
+                    text.push_str(&format!("({})·X{} + ", fmt(*value), column + 1));
+                }
+                text.push_str(&format!("({}) = 0; X{} = {}\n", fmt(equation.free_term),
+                    index + 1, fmt(equation.result)));
+            }
+            text
+        }
+        2 => {
+            let mut text = String::new();
+            for (index, action) in result.actions.iter().enumerate() {
+                text.push_str(&format!("X{} = {}\n", index + 1, action.label));
+            }
+            let symbolic_ei = document
+                .data
+                .model
+                .rods
+                .iter()
+                .enumerate()
+                .filter(|(_, rod)| !rod.is_tie)
+                .all(|(index, _)| {
+                    force_method::effective_ei(&document.data.model, &document.data.fem, index)
+                        .is_ok_and(|(_, numeric)| !numeric)
+                });
+            let (bending_label, axial_label) = if symbolic_ei {
+                let base = if document.data.model.rods.iter().filter(|rod| !rod.is_tie).all(|rod| rod.stiffness_preset_id.is_some()) { "E₀" } else { "EI₀" };
+                text.push_str(&format!("Вклады указаны как коэффициенты при общем множителе 1/{base}.\n\n"));
+                (if base == "E₀" { "M·m: коэф. при 1/E₀" } else { "M·m: коэф. при 1/EI₀" }, "N·n/EA")
+            } else if result.educational_rounding && result.flexibility_scale != 1.0 {
+                text.push_str(&format!(
+                    "Все вклады и уравнения умножены на EI_ref = {} перед округлением.\n\n",
+                    fmt(result.flexibility_scale)
+                ));
+                ("EI_ref·M·m/EI", "EI_ref·N·n/EA")
+            } else {
+                text.push('\n');
+                ("M·m/EI", "N·n/EA")
+            };
+            for (row, entries) in result.terms.iter().enumerate() {
+                for (column, terms) in entries.iter().enumerate() {
+                    text.push_str(&format!("{}:\n", if column == result.actions.len() {
+                        format!("Δ{}P", row + 1)
+                    } else { format!("δ{}{}", row + 1, column + 1) }));
+                    for term in terms {
+                        for part in &term.parts {
+                            text.push_str(&format!(
+                                "  {}: x = {}…{}; {} = {}, {} = {}, вклад = {}\n",
+                                term.rod_id,
+                                fmt(part.start),
+                                fmt(part.end),
+                                bending_label,
+                                fmt(part.bending),
+                                axial_label,
+                                fmt(part.axial),
+                                fmt(part.total)
+                            ));
+                        }
+                        text.push_str(&format!("  {}: {} = {}, {} = {}, вклад = {}\n",
+                            term.rod_id, bending_label, fmt(term.bending), axial_label,
+                            fmt(term.axial), fmt(term.total)));
+                    }
+                    text.push_str(&format!("  Сумма = {}\n\n", fmt(if column == result.actions.len() {
+                        result.equations[row].free_term
+                    } else { result.equations[row].coefficients[column] })));
+                }
+            }
+            text
+        }
+        3 => {
+            let mut text = format!("Проверка совместности: max |ΔᵢP + ΣδᵢⱼXⱼ| = {}\nПроверка взаимности: max |δᵢⱼ − δⱼᵢ| = {}\nГлобальное равновесие: ΣFx = {}, ΣFy = {}, ΣMz = {}\n",
+                fmt(result.checks.compatibility_error), fmt(result.checks.reciprocity_error),
+                fmt(result.checks.force_balance_x), fmt(result.checks.force_balance_y),
+                fmt(result.checks.moment_balance));
+            if let Some(symmetry) = &result.symmetry { text.push_str(&format!("{}\n", symmetry.description)); }
+            text
+        }
+        _ => format!("Степень статической неопределимости: {}. Основная система устойчива и статически определима.\nЗаменяющие усилия: {}\nУчебный расчёт: {}. Проверка симметрии: {}.\n",
+            result.original_redundancy,
+            result.actions.iter().enumerate()
+                .map(|(index, action)| format!("X{} = {}", index + 1, action.label))
+                .collect::<Vec<_>>().join(", "),
+            if result.educational_rounding { "включён" } else { "выключен" },
+            if result.symmetry.is_some() { "выполнена" } else { "не запрошена" }),
+    }
+}
+
 fn document_solve_floor(document: &mut Document) -> Result<(), String> {
     document.data.fem.reconcile(&document.data.model);
     document.floor_result = Some(FloorScheme::calculate(
@@ -1159,6 +1979,11 @@ fn document_results(document: &Document) -> Result<Vec<ffi::ResultLineDto>, Stri
     let kinematic =
         calculate_kinematic_displacement_components_with_rounding(&document.data.model, decimals)?;
     let mut lines = Vec::new();
+    let selected_units = [
+        document.data.fem.units.x,
+        document.data.fem.units.y,
+        document.data.fem.units.rotation,
+    ];
     for (component, (f, t, k)) in [
         (force.horizontal, thermal.horizontal, kinematic.horizontal),
         (force.vertical, thermal.vertical, kinematic.vertical),
@@ -1167,6 +1992,9 @@ fn document_results(document: &Document) -> Result<Vec<ffi::ResultLineDto>, Stri
     .into_iter()
     .enumerate()
     {
+        if !selected_units[component] {
+            continue;
+        }
         lines.push(ffi::ResultLineDto {
             effect: 0,
             component: component as u8,
@@ -1230,6 +2058,7 @@ fn document_results(document: &Document) -> Result<Vec<ffi::ResultLineDto>, Stri
 fn changed(document: &mut Document) {
     document.revision += 1;
     document.fem_result = None;
+    document.force_method_result = None;
     document.floor_result = None;
 }
 
@@ -1462,6 +2291,20 @@ fn document_remove_rod(document: &mut Document, index: u32) -> Result<(), String
     Ok(())
 }
 
+fn generated_ei_preset(model: &StructuralModel, rod: &Rod, previous_ei: f64) -> bool {
+    rod.rigidity_preset_id.is_some_and(|id| {
+        model.rigidity_presets.iter().any(|preset| {
+            preset.id == id
+                && preset.name.starts_with("EI МКЭ ")
+                && preset.value.numeric
+                && preset
+                    .value
+                    .numeric_value()
+                    .is_some_and(|value| (value - previous_ei).abs() <= 1e-9 * previous_ei.max(1.0))
+        })
+    })
+}
+
 /// Применяет обе таблицы за одну операцию. Сохранённые инженерные свойства
 /// строк и нагрузки МКЭ остаются привязаны к своим строкам.
 fn document_replace_geometry(
@@ -1541,6 +2384,7 @@ fn document_replace_geometry(
         }
     }
     let old = &document.data.model;
+    let old_fem = &document.data.fem;
     if old.supports.iter().any(|item| item.node >= nodes.len()) {
         return Err(
             "удаляемая точка содержит заданное смещение опоры; сначала удалите эту связь".into(),
@@ -1579,8 +2423,17 @@ fn document_replace_geometry(
                 lower_or_right: item.t_lower,
             });
             if index >= old.rods.len() {
-                rod.rigidity_preset_id = model.rigidity_presets.first().map(|value| value.id);
+                rod.rigidity_preset_id = model
+                    .rigidity_presets
+                    .first()
+                    .filter(|value| !value.name.starts_with("EI МКЭ "))
+                    .map(|value| value.id);
                 rod.thermal_preset_id = model.thermal_presets.first().map(|value| value.id);
+            }
+            let previous_ei = old_fem.members.get(index).map_or(0.0, |member| member.ei);
+            if (previous_ei - item.ei).abs() > 1e-12 && generated_ei_preset(old, &rod, previous_ei)
+            {
+                rod.rigidity_preset_id = None;
             }
             Ok(rod)
         })
@@ -1591,7 +2444,6 @@ fn document_replace_geometry(
         model.target_node = model.target_node.min(model.nodes.len() - 1);
     }
     validate_draft(&model)?;
-    let old_fem = &document.data.fem;
     let mut fem = old_fem.clone();
     fem.nodes = model
         .nodes
@@ -1831,6 +2683,24 @@ fn document_set_fem_rod(
         return Err("Затяжка передаёт только продольную силу; нагрузку задайте в узлах".into());
     }
     document.data.fem.reconcile(&document.data.model);
+    let previous_ei = document
+        .data
+        .fem
+        .members
+        .get(index as usize)
+        .ok_or("стержень не найден")?
+        .ei;
+    if (previous_ei - ei).abs() > 1e-12 {
+        let reset = document
+            .data
+            .model
+            .rods
+            .get(index as usize)
+            .is_some_and(|rod| generated_ei_preset(&document.data.model, rod, previous_ei));
+        if reset {
+            document.data.model.rods[index as usize].rigidity_preset_id = None;
+        }
+    }
     let rod = document
         .data
         .fem
@@ -2047,12 +2917,9 @@ fn document_remove_support_motion(
 fn document_recalculate_kinematic_reactions(document: &mut Document) -> Result<(), String> {
     let mut input = document.data.fem.clone();
     input.reconcile(&document.data.model);
-    input.units.x = true;
-    input.units.y = true;
-    input.units.rotation = !document
-        .data
-        .model
-        .is_internal_hinge_node(document.data.model.target_node);
+    if !input.units.x && !input.units.y && !input.units.rotation {
+        return Err("Выберите хотя бы одно направление единичной системы".into());
+    }
     let result = input.solve(&document.data.model)?;
     let mut updated = document.data.model.clone();
     updated.supports = result.kinematic_supports(&updated, &input)?;
@@ -2126,18 +2993,53 @@ fn document_save(document: &mut Document, path: &str) -> Result<String, String> 
     Ok(saved.to_string_lossy().into_owned())
 }
 
-fn document_export_word(document: &Document) -> Result<String, String> {
+fn force_report_diagrams(diagrams: Vec<ffi::ForceReportDiagramDto>) -> Vec<ForceReportDiagram> {
+    diagrams
+        .into_iter()
+        .map(|diagram| ForceReportDiagram {
+            stage: diagram.stage,
+            unit_case: diagram.unit_case as usize,
+            field: diagram.field,
+            png: diagram.png,
+        })
+        .collect()
+}
+
+fn document_export_word(
+    document: &Document,
+    diagrams: Vec<ffi::ForceReportDiagramDto>,
+) -> Result<String, String> {
+    let diagrams = force_report_diagrams(diagrams);
     let path = document.path.as_ref().ok_or("сначала сохраните проект")?;
+    if document.fem_result.is_none() {
+        let force_method = document
+            .force_method_result
+            .as_ref()
+            .ok_or("сначала выполните расчёт МКЭ или метод сил")?;
+        let bytes = build_force_method_word_report_with_diagrams(
+            &document.data.model,
+            &document.data.fem,
+            force_method,
+            &diagrams,
+        )?;
+        let output = save_word_report_for_path(path, &bytes)?;
+        return Ok(output.to_string_lossy().into_owned());
+    }
+    let fem = document.fem_result.as_ref().expect("проверено выше");
     let decimals = document
         .data
         .calculation_rounding
         .then_some(document.data.calculation_decimals);
-    let bytes = build_word_report_with_rounding(
+    let bytes = build_unified_word_report_with_force_method_and_diagrams(
         &document.data.model,
+        &document.data.fem,
+        fem,
+        document.force_method_result.as_ref(),
         document.data.rigidity,
         document.data.thermal_expansion,
         document.data.effects,
         decimals,
+        &diagrams,
     )?;
     let output = save_word_report_for_path(path, &bytes)?;
     Ok(output.to_string_lossy().into_owned())
@@ -2162,9 +3064,23 @@ fn document_export_fem_word(document: &Document, section_flags: u8) -> Result<St
     Ok(output.to_string_lossy().into_owned())
 }
 
-fn document_export_legacy(document: &Document) -> Result<String, String> {
+fn document_export_force_method_word(
+    document: &Document,
+    diagrams: Vec<ffi::ForceReportDiagramDto>,
+) -> Result<String, String> {
     let path = document.path.as_ref().ok_or("сначала сохраните проект")?;
-    let output = export_for_v050_for_path(path, &document.data)?;
+    let result = document
+        .force_method_result
+        .as_ref()
+        .ok_or("сначала выполните метод сил")?;
+    let diagrams = force_report_diagrams(diagrams);
+    let bytes = build_force_method_word_report_with_diagrams(
+        &document.data.model,
+        &document.data.fem,
+        result,
+        &diagrams,
+    )?;
+    let output = save_force_method_word_report_for_path(path, &bytes)?;
     Ok(output.to_string_lossy().into_owned())
 }
 
@@ -2213,6 +3129,7 @@ fn import_draft_nodes(draft: &ImportDraft) -> Vec<ffi::NodeDto> {
         },
         path: None,
         fem_result: None,
+        force_method_result: None,
         floor_result: None,
         revision: 0,
     };
@@ -2228,6 +3145,7 @@ fn import_draft_rods(draft: &ImportDraft) -> Vec<ffi::RodDto> {
         },
         path: None,
         fem_result: None,
+        force_method_result: None,
         floor_result: None,
         revision: 0,
     };
@@ -2246,6 +3164,48 @@ fn document_apply_import(document: &mut Document, draft: Box<ImportDraft>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_fem_ei_releases_only_generated_assignment() {
+        let mut document = new_document();
+        for (id, x) in [("A", 0.0), ("B", 2.0), ("C", 4.0)] {
+            document_add_node(&mut document, id, x, 0.0).unwrap();
+        }
+        document_add_rod(&mut document, "AB", 0, 1).unwrap();
+        document_add_rod(&mut document, "BC", 1, 2).unwrap();
+        document_set_fem_node(&mut document, 0, 1, 90.0, 0.0, 0.0, 0.0).unwrap();
+        document_set_fem_node(&mut document, 1, 0, 90.0, 0.0, -10.0, 0.0).unwrap();
+        document_set_fem_node(&mut document, 2, 3, 90.0, 0.0, 0.0, 0.0).unwrap();
+        for index in 0..2 {
+            document_set_fem_rod(&mut document, index, 0.0, 0.0, 1000.0, 100.0).unwrap();
+        }
+        document_solve_fem(&mut document).unwrap();
+        document_transfer_fem(&mut document).unwrap();
+        assert!(document.data.model.rods[1].rigidity_preset_id.is_some());
+        document_set_fem_rod(&mut document, 1, 0.0, 0.0, 1000.0, 200.0).unwrap();
+        assert!(document.data.model.rods[1].rigidity_preset_id.is_none());
+        document_solve_fem(&mut document).unwrap();
+        assert!(
+            (document.fem_result.as_ref().unwrap().actual.reactions[2][1] - 10.0 / 3.0).abs()
+                < 1e-8
+        );
+        document_transfer_fem(&mut document).unwrap();
+        let assigned = document.data.model.rods[1].rigidity_preset_id.unwrap();
+        let preset = document
+            .data
+            .model
+            .rigidity_presets
+            .iter_mut()
+            .find(|preset| preset.id == assigned)
+            .unwrap();
+        preset.value.numeric = false;
+        preset.value.symbolic_factor = 2.0;
+        document_set_fem_rod(&mut document, 1, 0.0, 0.0, 1000.0, 300.0).unwrap();
+        assert_eq!(
+            document.data.model.rods[1].rigidity_preset_id,
+            Some(assigned)
+        );
+    }
 
     #[test]
     fn hover_ordinate_uses_exact_parabola_between_rendered_samples() {
@@ -2285,6 +3245,7 @@ mod tests {
         document_add_rod(&mut document, "AB", 0, 1).unwrap();
         document_set_fem_node(&mut document, 0, 1, 90.0, 0.0, 0.0, 0.0).unwrap();
         document_add_point_load(&mut document, 0, 0.5, 0.0, -2.0, 0.0).unwrap();
+        document.data.fem.units.y = false;
         document.data.fem.units.rotation = false;
         document_set_target(&mut document, 1).unwrap();
         document_set_support_motion(&mut document, 0, 0, 90.0, 0.03, 0.0, 0.0, 0.0).unwrap();
@@ -2301,7 +3262,12 @@ mod tests {
             .unwrap();
         assert_eq!(horizontal.displacement, 0.03);
         assert!((horizontal.unit_x_reaction + 1.0).abs() < 1e-10);
+        assert_eq!(horizontal.unit_y_reaction, 0.0);
         assert_eq!(document.data.model.rods[0].load_diagram, Diagram::default());
+        assert!(document_results(&document)
+            .unwrap()
+            .iter()
+            .all(|line| line.component == 0));
         let displacement =
             calculate_kinematic_displacement_components_with_rounding(&document.data.model, None)
                 .unwrap();
@@ -2321,6 +3287,43 @@ mod tests {
         assert_eq!(document_settings(&document).local_axis_mode, 1);
         assert!(document_rods(&document)[0].local_axis_from_end);
         assert!(document_set_local_axis_mode(&mut document, 2).is_err());
+    }
+
+    #[test]
+    fn eai_catalog_assignment_is_atomic_and_uses_derived_values() {
+        let mut document = new_document();
+        document_replace_stiffness_presets(
+            &mut document,
+            vec![ffi::StiffnessPresetDto {
+                id: 1,
+                name: "Набор".into(),
+                numeric: true,
+                factor: 1.0,
+                mantissa: 12.0,
+                exponent: 3,
+                area: 1600.0,
+                inertia: 213333.33,
+            }],
+        )
+        .unwrap();
+        document_add_node(&mut document, "A", 0.0, 0.0).unwrap();
+        document_add_node(&mut document, "B", 2.0, 0.0).unwrap();
+        document_add_rod(&mut document, "AB", 0, 1).unwrap();
+        document_assign_stiffness_and_alpha(&mut document, vec![1], vec![-1]).unwrap();
+        assert_eq!(document_rods(&document)[0].stiffness_preset, 1);
+        assert_eq!(
+            document
+                .data
+                .model
+                .effective_member_ea(&document.data.model.rods[0], 0.0)
+                .unwrap(),
+            (19_200_000.0, true)
+        );
+        assert!(document_member_stiffness_display(&document, 0).contains("EA=19200000.00"));
+        assert!(document_replace_stiffness_presets(&mut document, vec![]).is_err());
+        assert_eq!(document_rods(&document)[0].stiffness_preset, 1);
+        document_assign_stiffness_and_alpha(&mut document, vec![-1], vec![-1]).unwrap();
+        assert_eq!(document_rods(&document)[0].stiffness_preset, -1);
     }
 
     #[test]

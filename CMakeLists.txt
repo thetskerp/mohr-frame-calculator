@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS version" FORCE)
 endif()
-project(MohrFrameQt VERSION 0.9.5 LANGUAGES CXX)
+project(MohrFrameQt VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -52,6 +52,8 @@ add_executable(mohr-frame-qt
   qt/geometry_editor.h
   qt/property_editor.cpp
   qt/property_editor.h
+  qt/stiffness_editor.cpp
+  qt/stiffness_editor.h
   qt/frame_view.cpp
   qt/frame_view.h
   qt/floor_scheme_view.cpp

@@ -15,10 +15,10 @@ use eframe::egui::{
 use fem_window::{FemWindow, ReactionDisplay};
 use mohr_frame::docx_report::{build_fem_word_report, build_word_report_with_rounding};
 use mohr_frame::project::{
-    export_for_v050, export_for_v050_for_path, load_project_from_path, project_name_from_path,
-    project_paths, project_paths_from_scheme, project_root_dir, sanitize_project_name_input,
-    save_fem_word_report, save_fem_word_report_for_path, save_project, save_project_to_path,
-    save_word_report, save_word_report_for_path, ProjectData,
+    load_project_from_path, project_name_from_path, project_paths, project_paths_from_scheme,
+    project_root_dir, sanitize_project_name_input, save_fem_word_report,
+    save_fem_word_report_for_path, save_project, save_project_to_path, save_word_report,
+    save_word_report_for_path, ProjectData,
 };
 use mohr_frame::{
     calculate_displacement_components_with_rounding,
@@ -251,6 +251,7 @@ impl MohrApp {
             view_state: self.canvas_view.clone(),
             calculation_rounding: self.calculation_rounding,
             calculation_decimals: self.calculation_decimals,
+            force_method_request: None,
         }
     }
 
@@ -362,27 +363,6 @@ impl MohrApp {
         }
     }
 
-    fn export_legacy_project(&mut self) {
-        let data = self.project_data();
-        let result = match self.project_path.as_deref() {
-            Some(path) => export_for_v050_for_path(path, &data),
-            None => export_for_v050(&self.project_name, &data),
-        };
-        match result {
-            Ok(path) => {
-                self.project_message = format!(
-                    "Совместимая копия v0.5.0 сохранена: {}. Эпюра mφ, поворот и вид холста в неё не входят.",
-                    path.display()
-                );
-                self.project_message_is_error = false;
-            }
-            Err(error) => {
-                self.project_message = format!("Экспорт v0.5.0: {error}");
-                self.project_message_is_error = true;
-            }
-        }
-    }
-
     fn clear_workspace(&mut self) {
         self.table_editor.close();
         self.property_editor.close();
@@ -413,7 +393,6 @@ impl MohrApp {
                         if ui.button("Открыть…").clicked() { self.open_project_file(); ui.close(); }
                         if ui.button("Сохранить").clicked() { self.save_project_file(); ui.close(); }
                         if ui.button("Экспорт в Word").clicked() { self.export_word_report(); ui.close(); }
-                        if ui.button("Экспорт v0.5.0").clicked() { self.export_legacy_project(); ui.close(); }
                         ui.separator();
                         if ui.button("Очистить схему…").clicked() { self.confirm_clear = true; ui.close(); }
                     });
@@ -1884,6 +1863,7 @@ fn default_model() -> StructuralModel {
             release_start_moment: false,
             release_end_moment: false,
             rigidity_preset_id: None,
+            stiffness_preset_id: None,
             thermal_preset_id: None,
             rigidity_factor: 1.0,
             section_height: 0.5,
@@ -1902,6 +1882,7 @@ fn default_model() -> StructuralModel {
         target_node: 1,
         local_axis_mode: mohr_frame::LocalAxisMode::EndpointOrder,
         rigidity_presets: Vec::new(),
+        stiffness_presets: Vec::new(),
         thermal_presets: Vec::new(),
         supports: Vec::new(),
     }
@@ -1925,6 +1906,7 @@ fn migrate_legacy_frame(frame: Frame) -> StructuralModel {
             release_start_moment: false,
             release_end_moment: false,
             rigidity_preset_id: None,
+            stiffness_preset_id: None,
             thermal_preset_id: None,
             rigidity_factor: segment.rigidity_factor,
             section_height: 0.5,
@@ -1945,6 +1927,7 @@ fn migrate_legacy_frame(frame: Frame) -> StructuralModel {
         target_node: nodes.len().saturating_sub(1).min(1),
         local_axis_mode: mohr_frame::LocalAxisMode::EndpointOrder,
         rigidity_presets: Vec::new(),
+        stiffness_presets: Vec::new(),
         thermal_presets: Vec::new(),
         supports: Vec::new(),
         nodes,

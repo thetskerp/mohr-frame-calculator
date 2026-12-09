@@ -281,10 +281,10 @@ impl FemWindow {
                                 self.solved_geometry = Some(GeometrySnapshot::of(model));
                                 self.case_index = 0;
                                 self.page = FemPage::Results;
-                                self.message = if mode == StiffnessMode::Determinate {
-                                    "Эпюры и реакции найдены без задания EA и EI; аналитическая жёсткость основного расчёта сохранится".into()
-                                } else {
-                                    "Эпюры и реакции рассчитаны с заданными EA и EI".into()
+                                self.message = match mode {
+                                    StiffnessMode::Determinate => "Эпюры и реакции найдены без задания EA и EI; аналитическая жёсткость основного расчёта сохранится".into(),
+                                    StiffnessMode::Relative => "Усилия и реакции рассчитаны по kₑA и kₑI; перемещения МКЭ показаны как коэффициенты при 1/E₀".into(),
+                                    StiffnessMode::Numeric => "Эпюры и реакции рассчитаны с заданными EA и EI".into(),
                                 };
                                 self.error = false;
                             }
@@ -409,11 +409,19 @@ impl FemWindow {
             if let Some(result) = &self.result {
                 match result.apply_to_model_with_rounding(model, input, decimals) {
                     Ok(updated) => {
-                        self.message = if result.stiffness_mode == StiffnessMode::Determinate {
-                            "Эпюры и единичные реакции переданы; аналитическое EI сохранено".into()
-                        } else {
-                            "Эпюры, численные EI и единичные реакции переданы в основной расчёт"
-                                .into()
+                        self.message = match result.stiffness_mode {
+                            StiffnessMode::Determinate => {
+                                "Эпюры и единичные реакции переданы; аналитическое EI сохранено"
+                                    .into()
+                            }
+                            StiffnessMode::Relative => {
+                                "Эпюры и единичные реакции переданы; аналитическое E₀ сохранено"
+                                    .into()
+                            }
+                            StiffnessMode::Numeric => {
+                                "Эпюры, численные EI и единичные реакции переданы в основной расчёт"
+                                    .into()
+                            }
                         };
                         self.error = false;
                         return Some(updated);

@@ -14,7 +14,12 @@ use crate::{
         FemProject, FemResult, LoadCaseResult, SectionForces, StiffnessMode, SupportKind,
         UnitComponent,
     },
-    format_number, CalculationResult, Diagram, DisplacementComponents, EffectsSelection, FiberSide,
+    force_method::{
+        effective_ea, effective_ei, FlexibilityTerm, ForceMethodResult, ReleasedAction,
+    },
+    format_number,
+    piecewise::{ForcePolynomial, ForceQuantity, PiecewiseMemberForces},
+    CalculationResult, Diagram, DisplacementComponents, EffectsSelection, FiberSide,
     IntegrationMethod, KinematicDisplacementComponents, KinematicResult, Rigidity, StructuralModel,
     SupportDirection, ThermalCalculationResult, ThermalDisplacementComponents, ThermalExpansion,
 };
@@ -22,6 +27,15 @@ use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 
 const REPORT_IMAGE_WIDTH: u32 = 1000;
 const REPORT_IMAGE_HEIGHT: u32 = 650;
+
+/// PNG эпюры, снятый непосредственно с Qt FrameView. Если снимок не передан,
+/// автономный генератор отчёта использует встроенную отрисовку.
+pub struct ForceReportDiagram {
+    pub stage: u8,
+    pub unit_case: usize,
+    pub field: u8,
+    pub png: Vec<u8>,
+}
 
 /// Независимый состав отчёта МКЭ; выбор сохраняется в открытом окне калькулятора.
 #[derive(Debug, Clone, Copy)]
@@ -158,6 +172,8 @@ pub fn build_fem_word_report(
         body.push_str(&heading("Опоры, жёсткости и нагрузки", 1));
         if result.stiffness_mode == StiffnessMode::Determinate {
             body.push_str(&paragraph("Рама статически определима: эпюры и реакции получены без задания EA и EI. Аналитическая жёсткость остаётся в основном расчёте перемещений.", None, false));
+        } else if result.stiffness_mode == StiffnessMode::Relative {
+            body.push_str(&paragraph("E задан коэффициентом при общем E₀. Механические усилия и реакции найдены по относительным жёсткостям kₑA и kₑI; перемещения МКЭ являются коэффициентами при 1/E₀, а не численными перемещениями.", None, false));
         }
         let rows = input
             .nodes
@@ -184,25 +200,48 @@ pub fn build_fem_word_report(
         let rows = input
             .members
             .iter()
-            .map(|m| {
-                vec![
+            .enumerate()
+            .map(|(index, m)| {
+                let ei = if model.rods[index].is_tie {
+                    "—".to_string()
+                } else {
+                    let (value, numeric) = model.effective_member_ei(&model.rods[index], m.ei)?;
+                    if numeric {
+                        format_number(value)
+                    } else {
+                        let base = if model.rods[index].stiffness_preset_id.is_some() {
+                            "E₀"
+                        } else {
+                            "EI₀"
+                        };
+                        format!("{} · {base}", format_number(value))
+                    }
+                };
+                Ok(vec![
                     m.id.clone(),
-                    if m.ea > 0.0 {
-                        format_number(m.ea)
+                    if model.rods[index].is_tie {
+                        "идеальная связь".into()
                     } else {
-                        "—".into()
+                        let (value, numeric) =
+                            model.effective_member_ea(&model.rods[index], m.ea)?;
+                        if numeric {
+                            format_number(value)
+                        } else if model.rods[index].stiffness_preset_id.is_some() {
+                            format!("{} · E₀", format_number(value))
+                        } else {
+                            "—".into()
+                        }
                     },
-                    if m.ei > 0.0 {
-                        format_number(m.ei)
-                    } else {
-                        "—".into()
-                    },
+                    ei,
                     format_number(m.qx),
                     format_number(m.qy),
-                ]
+                ])
             })
-            .collect::<Vec<_>>();
-        body.push_str(&table(&["Стержень", "EA", "EI", "qₓ", "qᵧ"], &rows));
+            .collect::<Result<Vec<_>, String>>()?;
+        body.push_str(&table(
+            &["Стержень", "EA", "EI расчётное", "qₓ", "qᵧ"],
+            &rows,
+        ));
         let rows = input
             .members
             .iter()
@@ -317,6 +356,1052 @@ pub fn build_fem_word_report(
     archive.finish()
 }
 
+/// Подробный отчёт метода сил по принятой пользователем основной системе.
+/// Единичные схемы и эпюры приводятся один раз для каждого неизвестного.
+pub fn build_force_method_word_report(
+    model: &StructuralModel,
+    input: &FemProject,
+    result: &ForceMethodResult,
+) -> Result<Vec<u8>, String> {
+    build_force_method_word_report_with_diagrams(model, input, result, &[])
+}
+
+pub fn build_force_method_word_report_with_diagrams(
+    model: &StructuralModel,
+    input: &FemProject,
+    result: &ForceMethodResult,
+    diagrams: &[ForceReportDiagram],
+) -> Result<Vec<u8>, String> {
+    let mut body = String::new();
+    let mut images: Vec<(String, Vec<u8>)> = Vec::new();
+    append_force_method_sections(&mut body, &mut images, model, input, result, true, diagrams)?;
+    package_force_method_docx(body, images)
+}
+
+fn append_force_method_sections(
+    body: &mut String,
+    images: &mut Vec<(String, Vec<u8>)>,
+    model: &StructuralModel,
+    input: &FemProject,
+    result: &ForceMethodResult,
+    standalone: bool,
+    diagrams: &[ForceReportDiagram],
+) -> Result<(), String> {
+    model.validate()?;
+    if !input.is_aligned(model) || result.primary_model.rods.len() != model.rods.len() {
+        return Err("схема метода сил не соответствует текущему проекту".into());
+    }
+    if result.actions.len() != result.unit_cases.len()
+        || result.actions.len() != result.equations.len()
+        || result.actions.len() != result.redundants.len()
+    {
+        return Err("результат метода сил неполон".into());
+    }
+    if standalone {
+        body.push_str(&paragraph(
+            "Расчёт плоской рамы методом сил",
+            Some("Title"),
+            true,
+        ));
+    } else {
+        body.push_str(page_break());
+        body.push_str(&heading("Расчёт методом сил", 1));
+    }
+    body.push_str(&paragraph(
+        &format!(
+            "Степень статической неопределимости: {}. Основная система выбрана вручную; число заменяющих действий: {}.",
+            result.original_redundancy,
+            result.actions.len()
+        ),
+        None,
+        false,
+    ));
+    body.push_str(&paragraph(
+        "Расчёт выполнен для механических нагрузок. Температурные и кинематические воздействия в этом расчёте не учитываются.",
+        None,
+        false,
+    ));
+    body.push_str(&paragraph(
+        if result.educational_rounding {
+            "Учебный расчёт: интегралы по участкам вычисляются из полиномов с полной точностью; вклад каждого участка умножается на EI_ref и округляется до двух знаков. Вклады стержней суммируются из уже округлённых участков. Далее до двух знаков округляются сумма вкладов и каждый шаг решения канонических уравнений. Ниже показаны также невязки по исходным неокруглённым интегралам."
+        } else {
+            "Вычисления выполнены с полной внутренней точностью; значения в отчёте форматируются для чтения."
+        },
+        None,
+        false,
+    ));
+    if result.educational_rounding {
+        body.push_str(&paragraph(
+            &format!(
+                "EI_ref = {}. Все канонические уравнения умножены на EI_ref до округления коэффициентов; неизвестные Xᵢ от такого общего множителя не меняются.",
+                method_precise_number(result.flexibility_scale)
+            ),
+            None,
+            false,
+        ));
+    }
+    let ei_rows = model
+        .rods
+        .iter()
+        .enumerate()
+        .filter(|(_, rod)| !rod.is_tie)
+        .map(|(index, rod)| {
+            let (value, numeric) = effective_ei(model, input, index)?;
+            Ok(vec![
+                rod.id.clone(),
+                if numeric {
+                    format_number(value)
+                } else {
+                    format!(
+                        "{} · {}",
+                        format_number(value),
+                        if rod.stiffness_preset_id.is_some() {
+                            "E₀"
+                        } else {
+                            "EI₀"
+                        }
+                    )
+                },
+                if rod.stiffness_preset_id.is_some() {
+                    "Набор E/A/I".to_string()
+                } else if rod.rigidity_preset_id.is_some() {
+                    let preset = model.rigidity_value(rod, Rigidity::Symbolic)?;
+                    if preset.numeric {
+                        "Численный набор EI".to_string()
+                    } else if input.members[index].ei > 0.0 {
+                        "Коэффициент набора × базовое EI".to_string()
+                    } else {
+                        "Аналитический набор EI".to_string()
+                    }
+                } else if input.members[index].ei > 0.0 {
+                    "Численное EI МКЭ".to_string()
+                } else {
+                    "Коэффициент стержня".to_string()
+                },
+            ])
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    body.push_str(&heading("Принятые EI стержней", 2));
+    body.push_str(&table(
+        &["Стержень", "EI в методе сил", "Источник"],
+        &ei_rows,
+    ));
+    if model
+        .rods
+        .iter()
+        .enumerate()
+        .filter(|(_, rod)| !rod.is_tie)
+        .all(|(index, _)| effective_ei(model, input, index).is_ok_and(|(_, numeric)| !numeric))
+    {
+        let base = if model
+            .rods
+            .iter()
+            .filter(|rod| !rod.is_tie)
+            .all(|rod| rod.stiffness_preset_id.is_some())
+        {
+            "E₀"
+        } else {
+            "EI₀"
+        };
+        body.push_str(&paragraph(
+            &format!("При аналитической жёсткости коэффициенты податливости и свободные члены даны при общем множителе 1/{base}. Он сокращается во всех канонических уравнениях."),
+            None,
+            false,
+        ));
+    }
+
+    if standalone {
+        body.push_str(&heading("1. Исходная схема", 1));
+        body.push_str(&paragraph(
+            "Глобальные оси: X направлена вправо, Y — вверх, положительный момент — против часовой стрелки. Стрелки реакций показаны по фактическому направлению, значения ниже — знаковые проекции на глобальные оси.",
+            None,
+            false,
+        ));
+        let physical = &result.final_case;
+        append_method_image(
+            body,
+            images,
+            "Исходная схема, загружение и фактические реакции",
+            render_unified_scheme_png(model, input, physical)?,
+        );
+        append_fem_reactions(body, model, input, "Итоговые реакции опор", physical, None);
+        append_method_global_equilibrium(body, model, input, physical);
+    }
+
+    body.push_str(&heading("2. Основная система", 1));
+    body.push_str(&paragraph(
+        "Каждая снятая связь заменена неизвестным усилием Xᵢ. Разрез внутреннего шарнира образует два независимых узла с одинаковыми координатами; силы на их сторонах равны по модулю и противоположны. Затяжка после снятия показана серым пунктиром: в основной системе она не передаёт усилие, а заменяющие силы на её концах равны по модулю и противоположны. На изображении совпадающие узлы накладываются друг на друга, поэтому состав ветвей указан в таблице.",
+        None,
+        false,
+    ));
+    for &rod_index in &result.released_tie_rods {
+        let rod = result
+            .primary_model
+            .rods
+            .get(rod_index)
+            .ok_or("не найдена снятая затяжка")?;
+        let start = &result.primary_model.nodes[rod.start_node];
+        let end = &result.primary_model.nodes[rod.end_node];
+        body.push_str(&paragraph(
+            &format!("Затяжка {} ({}–{}) снята в основной системе. Положительное заменяющее усилие действует на {} в сторону {}, а на {} — в сторону {}.", rod.id, start.id, end.id, start.id, end.id, end.id, start.id),
+            None,
+            false,
+        ));
+    }
+    append_method_image(
+        body,
+        images,
+        "Основная система и положительные направления всех неизвестных Xᵢ",
+        render_method_primary_actions_png(
+            &result.primary_model,
+            &result.primary_input,
+            &result.actions,
+            &result.released_tie_rods,
+        )?,
+    );
+    append_method_image(
+        body,
+        images,
+        "Основная система под заданной нагрузкой",
+        render_unified_scheme_png_with_inactive_ties(
+            &result.primary_model,
+            &result.primary_input,
+            &result.primary_actual,
+            &result.released_tie_rods,
+        )?,
+    );
+    append_fem_reactions(
+        body,
+        &result.primary_model,
+        &result.primary_input,
+        "Реакции основной системы от заданной нагрузки",
+        &result.primary_actual,
+        None,
+    );
+    append_method_global_equilibrium(
+        body,
+        &result.primary_model,
+        &result.primary_input,
+        &result.primary_actual,
+    );
+    let support_rows = result
+        .primary_model
+        .nodes
+        .iter()
+        .zip(&result.primary_input.nodes)
+        .map(|(node, data)| {
+            vec![
+                node.id.clone(),
+                format!(
+                    "({}, {})",
+                    format_number(node.position.x),
+                    format_number(node.position.y)
+                ),
+                data.support.label().into(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    body.push_str(&table(
+        &["Узел", "(X, Y)", "Опора основной системы"],
+        &support_rows,
+    ));
+    let rod_rows = result
+        .primary_model
+        .rods
+        .iter()
+        .enumerate()
+        .map(|(rod_index, rod)| {
+            vec![
+                rod.id.clone(),
+                result.primary_model.nodes[rod.start_node].id.clone(),
+                result.primary_model.nodes[rod.end_node].id.clone(),
+                if rod.release_start_moment {
+                    "да"
+                } else {
+                    "нет"
+                }
+                .into(),
+                if rod.release_end_moment {
+                    "да"
+                } else {
+                    "нет"
+                }
+                .into(),
+                if rod.is_tie {
+                    if result.released_tie_rods.contains(&rod_index) {
+                        "затяжка снята"
+                    } else {
+                        "затяжка активна"
+                    }
+                } else {
+                    "рамный стержень"
+                }
+                .into(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    body.push_str(&table(
+        &[
+            "Стержень",
+            "Начало",
+            "Конец",
+            "M освоб. в начале",
+            "M освоб. в конце",
+            "Состояние",
+        ],
+        &rod_rows,
+    ));
+    let action_rows = result
+        .actions
+        .iter()
+        .enumerate()
+        .flat_map(|(index, action)| {
+            action.applied.iter().map(move |load| {
+                vec![
+                    format!("X{}: {}", index + 1, action.label),
+                    result.primary_model.nodes[load.node].id.clone(),
+                    format_number(load.fx),
+                    format_number(load.fy),
+                    format_number(load.mz),
+                ]
+            })
+        })
+        .collect::<Vec<_>>();
+    body.push_str(&table(
+        &["Действие", "Узел", "Fₓ", "Fᵧ", "Mᶻ"],
+        &action_rows,
+    ));
+
+    let quantities = [FemQuantity::Moment, FemQuantity::Normal, FemQuantity::Shear];
+    body.push_str(&heading("3. Грузовые эпюры основной системы", 1));
+    for quantity in quantities {
+        append_method_diagram(
+            body,
+            images,
+            &result.primary_model,
+            &result.primary_actual,
+            quantity,
+            "Грузовая система P",
+            method_diagram_override(diagrams, 0, 0, quantity),
+        )?;
+    }
+
+    body.push_str(&heading("4. Единичные заменяющие системы", 1));
+    for (index, (action, case)) in result.actions.iter().zip(&result.unit_cases).enumerate() {
+        body.push_str(&heading(
+            &format!("X{}: {} = 1", index + 1, action.label),
+            2,
+        ));
+        let mut unit_input = result.primary_input.clone();
+        for node in &mut unit_input.nodes {
+            node.fx = 0.0;
+            node.fy = 0.0;
+            node.mz = 0.0;
+        }
+        for member in &mut unit_input.members {
+            member.qx = 0.0;
+            member.qy = 0.0;
+            member.point_loads.clear();
+        }
+        for load in &action.applied {
+            let node = &mut unit_input.nodes[load.node];
+            node.fx += load.fx;
+            node.fy += load.fy;
+            node.mz += load.mz;
+        }
+        append_method_image(
+            body,
+            images,
+            &format!("Единичные силы для X{}", index + 1),
+            render_unified_scheme_png_with_inactive_ties(
+                &result.primary_model,
+                &unit_input,
+                case,
+                &result.released_tie_rods,
+            )?,
+        );
+        append_fem_reactions(
+            body,
+            &result.primary_model,
+            &unit_input,
+            &format!("Реакции единичной системы X{}", index + 1),
+            case,
+            None,
+        );
+        append_method_global_equilibrium(body, &result.primary_model, &unit_input, case);
+        for quantity in [FemQuantity::Moment, FemQuantity::Normal, FemQuantity::Shear] {
+            append_method_diagram(
+                body,
+                images,
+                &result.primary_model,
+                case,
+                quantity,
+                &format!("Единичная система X{}", index + 1),
+                method_diagram_override(diagrams, 1, index, quantity),
+            )?;
+        }
+    }
+
+    body.push_str(&heading("5. Канонические уравнения", 1));
+    body.push_str(&paragraph(
+        if result.used_axial {
+            "δᵢⱼ = Σ[∫ MᵢMⱼ/(EI) dx + ∫ NᵢNⱼ/(EA) dx]; ΔᵢP вычисляется аналогично по грузовым эпюрам."
+        } else {
+            "δᵢⱼ = Σ∫ MᵢMⱼ/(EI) dx; ΔᵢP = Σ∫ MᵢMₚ/(EI) dx. Продольная деформация в данной постановке не учитывается."
+        },
+        None,
+        false,
+    ));
+    if result.educational_rounding {
+        body.push_str(&paragraph(
+            "В таблицах ниже δ′ᵢⱼ = EI_ref·δᵢⱼ и Δ′ᵢP = EI_ref·ΔᵢP. Уравнения записаны как Σδ′ᵢⱼXⱼ + Δ′ᵢP = 0.",
+            None,
+            false,
+        ));
+    }
+    for (row, equation) in result.equations.iter().enumerate() {
+        let formula = equation
+            .coefficients
+            .iter()
+            .enumerate()
+            .map(|(col, coefficient)| {
+                format!(
+                    "({})·X{}",
+                    method_number(*coefficient, result.educational_rounding),
+                    col + 1
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        body.push_str(&calculation_paragraph(&format!(
+            "Уравнение {}: {} + ({}) = 0.",
+            row + 1,
+            formula,
+            method_number(equation.free_term, result.educational_rounding)
+        )));
+    }
+
+    body.push_str(&heading("6. Перемножение эпюр", 1));
+    let product_context = MethodProductContext {
+        model,
+        input,
+        scale: result.flexibility_scale,
+        include_axial: result.used_axial,
+        educational: result.educational_rounding,
+    };
+    for (row, columns) in result.terms.iter().enumerate() {
+        for (col, rod_terms) in columns.iter().enumerate() {
+            let title = if col == result.actions.len() {
+                format!("Δ{}P = Σ вкладов", row + 1)
+            } else {
+                format!("δ{}{} = Σ вкладов", row + 1, col + 1)
+            };
+            body.push_str(&heading(&title, 2));
+            let rows = rod_terms
+                .iter()
+                .map(|term| {
+                    vec![
+                        term.rod_id.clone(),
+                        method_number(term.bending, result.educational_rounding),
+                        method_number(term.axial, result.educational_rounding),
+                        method_number(term.total, result.educational_rounding),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            body.push_str(&table(
+                &["Стержень", "Изгиб", "Осевой вклад", "Итого"],
+                &rows,
+            ));
+            let left = &result.unit_cases[row];
+            let right = if col == result.actions.len() {
+                &result.primary_actual
+            } else {
+                &result.unit_cases[col]
+            };
+            for (rod_index, term) in rod_terms.iter().enumerate() {
+                body.push_str(&method_piecewise_product_details(
+                    &left.members[rod_index],
+                    &right.members[rod_index],
+                    rod_index,
+                    term,
+                    &product_context,
+                )?);
+            }
+            let value = if col == result.actions.len() {
+                result.equations[row].free_term
+            } else {
+                result.equations[row].coefficients[col]
+            };
+            body.push_str(&calculation_paragraph(&format!(
+                "{} = {}.",
+                title.split(' ').next().unwrap_or("Коэффициент"),
+                method_number(value, result.educational_rounding)
+            )));
+        }
+    }
+
+    body.push_str(&heading("7. Решение канонической системы", 1));
+    body.push_str(&method_gaussian_details(result)?);
+
+    body.push_str(&heading("8. Неизвестные и итоговые усилия", 1));
+    let unknown_rows = result
+        .actions
+        .iter()
+        .zip(&result.redundants)
+        .enumerate()
+        .map(|(index, (action, value))| {
+            vec![
+                format!("X{}", index + 1),
+                action.label.clone(),
+                method_number(*value, result.educational_rounding),
+            ]
+        })
+        .collect::<Vec<_>>();
+    body.push_str(&table(
+        &["Неизвестное", "Направление +", "Значение"],
+        &unknown_rows,
+    ));
+    body.push_str(&paragraph(
+        "Итоговые усилия получены наложением грузовой системы P и единичных систем с найденными Xᵢ.",
+        None,
+        false,
+    ));
+    for quantity in [FemQuantity::Moment, FemQuantity::Normal, FemQuantity::Shear] {
+        append_method_diagram(
+            body,
+            images,
+            &result.primary_model,
+            &result.final_case,
+            quantity,
+            "Итоговая система",
+            method_diagram_override(diagrams, 2, 0, quantity),
+        )?;
+    }
+
+    body.push_str(&heading("9. Проверки", 1));
+    body.push_str(&table(
+        &["Проверка", "Невязка"],
+        &[
+            vec![
+                "Взаимность δᵢⱼ = δⱼᵢ".into(),
+                method_precise_number(result.checks.reciprocity_error),
+            ],
+            vec![
+                "Совместность деформаций (максимум)".into(),
+                method_precise_number(result.checks.compatibility_error),
+            ],
+            vec![
+                "ΣFₓ".into(),
+                method_precise_number(result.checks.force_balance_x),
+            ],
+            vec![
+                "ΣFᵧ".into(),
+                method_precise_number(result.checks.force_balance_y),
+            ],
+            vec![
+                "ΣM₀".into(),
+                method_precise_number(result.checks.moment_balance),
+            ],
+        ],
+    ));
+    if let Some(symmetry) = &result.symmetry {
+        body.push_str(&paragraph(
+            &format!(
+                "Дополнительная проверка симметрии: {}",
+                symmetry.description
+            ),
+            None,
+            false,
+        ));
+    }
+    Ok(())
+}
+
+fn method_number(value: f64, educational: bool) -> String {
+    if educational {
+        if value.abs() < 0.005 {
+            "0.00".into()
+        } else {
+            format!("{value:.2}")
+        }
+    } else {
+        format_number(value)
+    }
+}
+
+fn method_precise_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    if value.abs() < 1e-6 || value.abs() >= 1e12 {
+        return format!("{value:.12e}");
+    }
+    let text = format!("{value:.15}");
+    text.trim_end_matches('0').trim_end_matches('.').into()
+}
+
+fn method_gaussian_details(result: &ForceMethodResult) -> Result<String, String> {
+    let n = result.equations.len();
+    let mut a = result
+        .equations
+        .iter()
+        .map(|equation| equation.coefficients.clone())
+        .collect::<Vec<_>>();
+    let mut b = result
+        .equations
+        .iter()
+        .map(|equation| -equation.free_term)
+        .collect::<Vec<_>>();
+    let educational = result.educational_rounding;
+    let scale = a
+        .iter()
+        .flatten()
+        .map(|value| value.abs())
+        .fold(0.0_f64, f64::max);
+    if n == 0 || a.iter().any(|row| row.len() != n) || scale <= 0.0 {
+        return Err("каноническая система для отчёта неполна".into());
+    }
+    let mut text = String::new();
+    text.push_str(&paragraph(
+        "Расширенная матрица составлена из коэффициентов предыдущего раздела: A·X = −Δ. При учебном режиме каждый записываемый шаг округляется до двух знаков.",
+        None,
+        false,
+    ));
+    for row in 0..n {
+        let coefficients = a[row]
+            .iter()
+            .map(|value| method_number(*value, educational))
+            .collect::<Vec<_>>()
+            .join("; ");
+        text.push_str(&calculation_paragraph(&format!(
+            "Строка {}: [{} | {}].",
+            row + 1,
+            coefficients,
+            method_number(b[row], educational)
+        )));
+    }
+    for pivot_col in 0..n {
+        let pivot_row = (pivot_col..n)
+            .max_by(|&left, &right| {
+                a[left][pivot_col]
+                    .abs()
+                    .total_cmp(&a[right][pivot_col].abs())
+            })
+            .ok_or("не найдена ведущая строка")?;
+        if a[pivot_row][pivot_col].abs() <= scale * 1e-10 {
+            return Err("матрица податливости для отчёта вырождена".into());
+        }
+        if pivot_row != pivot_col {
+            a.swap(pivot_row, pivot_col);
+            b.swap(pivot_row, pivot_col);
+            text.push_str(&calculation_paragraph(&format!(
+                "Перестановка строк {} и {} для выбора ведущего элемента.",
+                pivot_col + 1,
+                pivot_row + 1
+            )));
+        }
+        let pivot_values = a[pivot_col].clone();
+        for row in pivot_col + 1..n {
+            let raw_factor = a[row][pivot_col] / a[pivot_col][pivot_col];
+            let factor = if educational {
+                method_round2(raw_factor)
+            } else {
+                raw_factor
+            };
+            text.push_str(&calculation_paragraph(&format!(
+                "Исключение строки {} по столбцу {}: k = {} / {} = {}{}.",
+                row + 1,
+                pivot_col + 1,
+                method_number(a[row][pivot_col], educational),
+                method_number(a[pivot_col][pivot_col], educational),
+                method_number(factor, educational),
+                if educational {
+                    " (округлено)"
+                } else {
+                    ""
+                }
+            )));
+            a[row][pivot_col] = 0.0;
+            for col in pivot_col + 1..n {
+                let old = a[row][col];
+                let raw_product = factor * pivot_values[col];
+                let product = if educational {
+                    method_round2(raw_product)
+                } else {
+                    raw_product
+                };
+                let raw_new = old - product;
+                a[row][col] = if educational {
+                    method_round2(raw_new)
+                } else {
+                    raw_new
+                };
+                text.push_str(&calculation_paragraph(&format!(
+                    "a{}{} = {} − ({})·({}) = {} − ({}) = {}.",
+                    row + 1,
+                    col + 1,
+                    method_number(old, educational),
+                    method_number(factor, educational),
+                    method_number(pivot_values[col], educational),
+                    method_number(old, educational),
+                    method_number(product, educational),
+                    method_number(a[row][col], educational)
+                )));
+            }
+            let old = b[row];
+            let raw_product = factor * b[pivot_col];
+            let product = if educational {
+                method_round2(raw_product)
+            } else {
+                raw_product
+            };
+            let raw_new = old - product;
+            b[row] = if educational {
+                method_round2(raw_new)
+            } else {
+                raw_new
+            };
+            text.push_str(&calculation_paragraph(&format!(
+                "b{} = {} − ({})·({}) = {} − ({}) = {}.",
+                row + 1,
+                method_number(old, educational),
+                method_number(factor, educational),
+                method_number(b[pivot_col], educational),
+                method_number(old, educational),
+                method_number(product, educational),
+                method_number(b[row], educational)
+            )));
+        }
+    }
+    let mut values = vec![0.0; n];
+    for row in (0..n).rev() {
+        let mut rhs = b[row];
+        for col in row + 1..n {
+            let old_rhs = rhs;
+            let raw_product = a[row][col] * values[col];
+            let product = if educational {
+                method_round2(raw_product)
+            } else {
+                raw_product
+            };
+            let raw_rhs = rhs - product;
+            rhs = if educational {
+                method_round2(raw_rhs)
+            } else {
+                raw_rhs
+            };
+            text.push_str(&calculation_paragraph(&format!(
+                "Обратный ход, строка {}: {} − ({})·X{} = {} − ({}) = {}.",
+                row + 1,
+                method_number(old_rhs, educational),
+                method_number(a[row][col], educational),
+                col + 1,
+                method_number(old_rhs, educational),
+                method_number(product, educational),
+                method_number(rhs, educational)
+            )));
+        }
+        let raw_value = rhs / a[row][row];
+        values[row] = if educational {
+            method_round2(raw_value)
+        } else {
+            raw_value
+        };
+        text.push_str(&calculation_paragraph(&format!(
+            "X{} = {} / {} = {}.",
+            row + 1,
+            method_number(rhs, educational),
+            method_number(a[row][row], educational),
+            method_number(values[row], educational)
+        )));
+    }
+    if values
+        .iter()
+        .zip(&result.redundants)
+        .any(|(shown, solved)| (*shown - solved).abs() > 1e-7 * solved.abs().max(1.0))
+    {
+        return Err("шаги решения в отчёте расходятся с расчётом метода сил".into());
+    }
+    Ok(text)
+}
+
+fn method_round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn method_polynomial(poly: ForcePolynomial) -> String {
+    method_expanded_polynomial(&poly.c)
+}
+
+fn method_formula_number(value: f64) -> String {
+    method_precise_number(value)
+}
+
+fn method_product_polynomial(left: ForcePolynomial, right: ForcePolynomial) -> [f64; 5] {
+    let mut result = [0.0; 5];
+    for (i, a) in left.c.iter().enumerate() {
+        for (j, b) in right.c.iter().enumerate() {
+            result[i + j] += a * b;
+        }
+    }
+    result
+}
+
+fn method_expanded_polynomial(coefficients: &[f64]) -> String {
+    let scale = coefficients
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0, f64::max);
+    let terms = coefficients
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| **value != 0.0 && value.abs() > scale * 1e-12)
+        .map(|(power, value)| {
+            let x = match power {
+                0 => "".into(),
+                1 => "·x".into(),
+                2 => "·x²".into(),
+                3 => "·x³".into(),
+                4 => "·x⁴".into(),
+                _ => format!("·x^{power}"),
+            };
+            format!("({}){x}", method_formula_number(*value))
+        })
+        .collect::<Vec<_>>();
+    if terms.is_empty() {
+        "0".into()
+    } else {
+        terms.join(" + ")
+    }
+}
+
+fn method_primitive(coefficients: &[f64]) -> String {
+    let scale = coefficients
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0, f64::max);
+    let terms = coefficients
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| **value != 0.0 && value.abs() > scale * 1e-12)
+        .map(|(power, value)| {
+            let x = match power + 1 {
+                1 => "x".into(),
+                2 => "x²".into(),
+                3 => "x³".into(),
+                4 => "x⁴".into(),
+                degree => format!("x^{degree}"),
+            };
+            if power == 0 {
+                format!("({})·{x}", method_formula_number(*value))
+            } else {
+                format!("({})·{x}/{}", method_formula_number(*value), power + 1)
+            }
+        })
+        .collect::<Vec<_>>();
+    if terms.is_empty() {
+        "0".into()
+    } else {
+        terms.join(" + ")
+    }
+}
+
+struct MethodProductContext<'a> {
+    model: &'a StructuralModel,
+    input: &'a FemProject,
+    scale: f64,
+    include_axial: bool,
+    educational: bool,
+}
+
+fn method_piecewise_product_details(
+    left: &crate::fem::MemberResult,
+    right: &crate::fem::MemberResult,
+    rod_index: usize,
+    term: &FlexibilityTerm,
+    context: &MethodProductContext<'_>,
+) -> Result<String, String> {
+    let first = PiecewiseMemberForces::from_member(left)?;
+    let second = PiecewiseMemberForces::from_member(right)?;
+    if left.length != right.length {
+        return Err("нельзя перемножить эпюры стержней разной длины".into());
+    }
+    let rod = &context.model.rods[rod_index];
+    let ei = effective_ei(context.model, context.input, rod_index)?.0;
+    let ea = effective_ea(context.model, context.input, rod_index)?.0;
+    if !ei.is_finite() || ei <= 0.0 {
+        return Err(format!("стержень {}: EI некорректно", rod.id));
+    }
+    if context.include_axial && (!ea.is_finite() || ea <= 0.0) {
+        return Err(format!("стержень {}: EA некорректно", rod.id));
+    }
+    let bending_parts =
+        first.integrate_product_parts(&second, ForceQuantity::Moment, ForceQuantity::Moment)?;
+    let axial_parts = if context.include_axial {
+        Some(first.integrate_product_parts(
+            &second,
+            ForceQuantity::Normal,
+            ForceQuantity::Normal,
+        )?)
+    } else {
+        None
+    };
+    if term.parts.len() != bending_parts.len()
+        || axial_parts
+            .as_ref()
+            .is_some_and(|parts| parts.len() != bending_parts.len())
+    {
+        return Err(format!(
+            "стержень {}: число участков не совпадает с расчётом ядра",
+            rod.id
+        ));
+    }
+    let mut text = String::new();
+    let mut bending_raw_sum = 0.0;
+    let mut axial_raw_sum = 0.0;
+    let mut bending_recorded_sum = 0.0;
+    let mut axial_recorded_sum = 0.0;
+    let mut total_recorded_sum = 0.0;
+    let mut has_piece = false;
+    let factor = if context.educational { "EI_ref" } else { "1" };
+    for (index, part) in term.parts.iter().enumerate() {
+        let raw = &bending_parts[index];
+        if (part.start - raw.start).abs() > 1e-10 || (part.end - raw.end).abs() > 1e-10 {
+            return Err(format!(
+                "стержень {}: границы участков не совпадают",
+                rod.id
+            ));
+        }
+        let midpoint = (part.start + part.end) / 2.0;
+        let a = first
+            .intervals
+            .iter()
+            .find(|interval| interval.start <= midpoint && midpoint < interval.end)
+            .ok_or("не найден участок первой эпюры")?;
+        let b = second
+            .intervals
+            .iter()
+            .find(|interval| interval.start <= midpoint && midpoint < interval.end)
+            .ok_or("не найден участок второй эпюры")?;
+        let m_first = a.polynomial(ForceQuantity::Moment);
+        let m_second = b.polynomial(ForceQuantity::Moment);
+        let m_product = method_product_polynomial(m_first, m_second);
+        let bending = raw.value * context.scale / ei;
+        let axial = axial_parts
+            .as_ref()
+            .map_or(0.0, |parts| parts[index].value * context.scale / ea);
+        bending_raw_sum += bending;
+        axial_raw_sum += axial;
+        bending_recorded_sum += part.bending;
+        axial_recorded_sum += part.axial;
+        total_recorded_sum += part.total;
+        has_piece |= bending != 0.0 || axial != 0.0;
+        let mut line = format!(
+            "Стержень {}, x ∈ [{}, {}]: Mᵢ(x) = {}; Mⱼ(x) = {}; MᵢMⱼ = {}; {factor}/EI = {}/{}; {factor}/EI · [{}] от {} до {} = {} → {}.",
+            rod.id,
+            method_precise_number(part.start),
+            method_precise_number(part.end),
+            method_polynomial(m_first),
+            method_polynomial(m_second),
+            method_expanded_polynomial(&m_product),
+            method_precise_number(context.scale),
+            method_precise_number(ei),
+            method_primitive(&m_product),
+            method_precise_number(part.start),
+            method_precise_number(part.end),
+            method_formula_number(bending),
+            method_number(part.bending, context.educational),
+        );
+        if context.include_axial {
+            let n_first = a.polynomial(ForceQuantity::Normal);
+            let n_second = b.polynomial(ForceQuantity::Normal);
+            let n_product = method_product_polynomial(n_first, n_second);
+            line.push_str(&format!(
+                " Nᵢ(x) = {}; Nⱼ(x) = {}; NᵢNⱼ = {}; {factor}/EA = {}/{}; {factor}/EA · [{}] от {} до {} = {} → {}.",
+                method_polynomial(n_first),
+                method_polynomial(n_second),
+                method_expanded_polynomial(&n_product),
+                method_precise_number(context.scale),
+                method_precise_number(ea),
+                method_primitive(&n_product),
+                method_precise_number(part.start),
+                method_precise_number(part.end),
+                method_formula_number(axial),
+                method_number(part.axial, context.educational),
+            ));
+        }
+        line.push_str(&format!(
+            " Записанный итог участка = {}.",
+            method_number(part.total, context.educational)
+        ));
+        text.push_str(&calculation_paragraph(&line));
+    }
+    if !has_piece {
+        return Ok(String::new());
+    }
+    let tolerance = 1e-7 * term.total.abs().max(1.0);
+    if (bending_recorded_sum - term.bending).abs() > tolerance
+        || (axial_recorded_sum - term.axial).abs() > tolerance
+        || (total_recorded_sum - term.total).abs() > tolerance
+    {
+        return Err(format!(
+            "стержень {}: вклады участков не совпадают с расчётом ядра",
+            rod.id
+        ));
+    }
+    text.push_str(&calculation_paragraph(&format!(
+        "Стержень {}: Σ точных участков изгиба = {}; Σ записанных участков изгиба = {}; Σ точных осевых участков = {}; Σ записанных осевых участков = {}; суммарный записанный вклад = {}.",
+        rod.id,
+        method_formula_number(bending_raw_sum),
+        method_number(term.bending, context.educational),
+        method_formula_number(axial_raw_sum),
+        method_number(term.axial, context.educational),
+        method_number(term.total, context.educational),
+    )));
+    Ok(text)
+}
+
+fn append_method_image(
+    body: &mut String,
+    images: &mut Vec<(String, Vec<u8>)>,
+    description: &str,
+    bytes: Vec<u8>,
+) {
+    let rid = images.len() + 2;
+    images.push((format!("method_{rid}.png"), bytes));
+    body.push_str(&caption(description));
+    body.push_str(&fem_image_paragraph(rid, description));
+}
+
+fn package_force_method_docx(
+    mut body: String,
+    images: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<u8>, String> {
+    body.push_str(r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1008" w:right="1008" w:bottom="1008" w:left="1008"/></w:sectPr>"#);
+    let document_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>{body}</w:body></w:document>"#
+    );
+    let mut relationships = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+    );
+    for (index, (name, _)) in images.iter().enumerate() {
+        relationships.push_str(&format!(r#"<Relationship Id="rId{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{}"/>"#, index + 2, name));
+    }
+    relationships.push_str("</Relationships>");
+    let mut archive = StoredZip::default();
+    archive.add("[Content_Types].xml", content_types_xml().as_bytes());
+    archive.add("_rels/.rels", package_relationships_xml().as_bytes());
+    archive.add("docProps/core.xml", core_properties_xml().as_bytes());
+    archive.add("docProps/app.xml", app_properties_xml().as_bytes());
+    archive.add("word/document.xml", document_xml.as_bytes());
+    archive.add("word/_rels/document.xml.rels", relationships.as_bytes());
+    archive.add("word/styles.xml", styles_xml().as_bytes());
+    for (name, bytes) in images {
+        archive.add(&format!("word/media/{name}"), &bytes);
+    }
+    archive.finish()
+}
+
 #[derive(Clone, Copy)]
 enum FemQuantity {
     Moment,
@@ -348,6 +1433,10 @@ impl FemQuantity {
     }
 }
 
+fn report_clean_number(value: f64) -> String {
+    format_number(if value.abs() < 1e-10 { 0.0 } else { value })
+}
+
 fn append_fem_reactions(
     body: &mut String,
     model: &StructuralModel,
@@ -366,12 +1455,12 @@ fn append_fem_reactions(
         .map(|((node, data), r)| {
             vec![
                 node.id.clone(),
-                format_number(r[0]),
-                format_number(r[1]),
-                format_number(r[2]),
+                report_clean_number(r[0]),
+                report_clean_number(r[1]),
+                report_clean_number(r[2]),
                 if matches!(data.support, SupportKind::Roller | SupportKind::Guided) {
                     let angle = data.normal_deg.to_radians();
-                    format_number(r[0] * angle.cos() + r[1] * angle.sin())
+                    report_clean_number(r[0] * angle.cos() + r[1] * angle.sin())
                 } else {
                     "—".into()
                 },
@@ -388,9 +1477,9 @@ fn append_fem_reactions(
             for i in 0..3 {
                 row.push(format!(
                     "{} − {} = {}",
-                    format_number(step.member_end_forces[i]),
-                    format_number(step.applied_load[i]),
-                    format_number(step.reaction[i])
+                    report_clean_number(step.member_end_forces[i]),
+                    report_clean_number(step.applied_load[i]),
+                    report_clean_number(step.reaction[i])
                 ));
             }
             row
@@ -402,6 +1491,105 @@ fn append_fem_reactions(
     ));
 }
 
+fn append_method_global_equilibrium(
+    body: &mut String,
+    model: &StructuralModel,
+    input: &FemProject,
+    case: &LoadCaseResult,
+) {
+    let mut contributions: Vec<(String, [f64; 3])> = Vec::new();
+    for ((node, load), reaction) in model.nodes.iter().zip(&input.nodes).zip(&case.reactions) {
+        let x = node.position.x;
+        let y = node.position.y;
+        if reaction.iter().any(|value| value.abs() > 1e-10) {
+            contributions.push((
+                format!("Реакция {}", node.id),
+                [
+                    reaction[0],
+                    reaction[1],
+                    x * reaction[1] - y * reaction[0] + reaction[2],
+                ],
+            ));
+        }
+        if load.fx.abs() > 1e-10 || load.fy.abs() > 1e-10 || load.mz.abs() > 1e-10 {
+            contributions.push((
+                format!("Нагрузка в {}", node.id),
+                [load.fx, load.fy, x * load.fy - y * load.fx + load.mz],
+            ));
+        }
+    }
+    for (rod, member) in model.rods.iter().zip(&input.members) {
+        let start = model.nodes[rod.start_node].position;
+        let end = model.nodes[rod.end_node].position;
+        let length = (end.x - start.x).hypot(end.y - start.y);
+        if member.qx.abs() > 1e-10 || member.qy.abs() > 1e-10 {
+            let fx = member.qx * length;
+            let fy = member.qy * length;
+            let x = (start.x + end.x) / 2.0;
+            let y = (start.y + end.y) / 2.0;
+            contributions.push((format!("q·L на {}", rod.id), [fx, fy, x * fy - y * fx]));
+        }
+        for (index, load) in member.point_loads.iter().enumerate() {
+            let x = start.x + (end.x - start.x) * load.xi;
+            let y = start.y + (end.y - start.y) * load.xi;
+            contributions.push((
+                format!("Сила/момент {} на {}", index + 1, rod.id),
+                [load.fx, load.fy, x * load.fy - y * load.fx + load.mz],
+            ));
+        }
+    }
+    let sums = (0..3)
+        .map(|column| {
+            contributions
+                .iter()
+                .map(|(_, values)| values[column])
+                .sum::<f64>()
+        })
+        .collect::<Vec<_>>();
+    let mut rows = contributions
+        .iter()
+        .map(|(name, values)| {
+            vec![
+                name.clone(),
+                report_clean_number(values[0]),
+                report_clean_number(values[1]),
+                report_clean_number(values[2]),
+            ]
+        })
+        .collect::<Vec<_>>();
+    rows.push(vec![
+        "Σ".into(),
+        report_clean_number(sums[0]),
+        report_clean_number(sums[1]),
+        report_clean_number(sums[2]),
+    ]);
+    body.push_str(&heading("Уравнения равновесия всей системы", 2));
+    body.push_str(&paragraph(
+        "Момент M₀ взят относительно начала глобальных осей: M₀ = x·Fᵧ − y·Fₓ + Mᶻ. Для распределённой нагрузки равнодействующая равна q·L и приложена в середине стержня. Таблица округлена для чтения; в уравнениях ниже показаны более точные слагаемые и невязка по исходным значениям.",
+        None,
+        false,
+    ));
+    body.push_str(&table(&["Источник", "Fₓ", "Fᵧ", "M₀"], &rows));
+    for (column, axis) in ["Fₓ", "Fᵧ", "M₀"].iter().enumerate() {
+        let terms = contributions
+            .iter()
+            .filter(|(_, values)| values[column].abs() > 1e-10)
+            .map(|(_, values)| format!("({})", method_precise_number(values[column])))
+            .collect::<Vec<_>>();
+        body.push_str(&calculation_paragraph(&format!(
+            "Σ{} = {} ≈ {}; невязка по исходным значениям = {}.",
+            axis,
+            if terms.is_empty() {
+                "0".into()
+            } else {
+                terms.join(" + ")
+            },
+            report_clean_number(sums[column]),
+            method_precise_number(sums[column])
+        )));
+    }
+}
+
 fn append_fem_diagram(
     body: &mut String,
     images: &mut Vec<(String, Vec<u8>)>,
@@ -410,11 +1598,60 @@ fn append_fem_diagram(
     quantity: FemQuantity,
     title: &str,
 ) -> Result<(), String> {
+    append_fem_diagram_with_image(body, images, model, case, quantity, title, None)
+}
+
+fn method_diagram_override(
+    diagrams: &[ForceReportDiagram],
+    stage: u8,
+    unit_case: usize,
+    quantity: FemQuantity,
+) -> Option<&[u8]> {
+    let field = match quantity {
+        FemQuantity::Moment => 0,
+        FemQuantity::Normal => 1,
+        FemQuantity::Shear => 2,
+    };
+    diagrams
+        .iter()
+        .find(|image| image.stage == stage && image.unit_case == unit_case && image.field == field)
+        .map(|image| image.png.as_slice())
+}
+
+fn append_method_diagram(
+    body: &mut String,
+    images: &mut Vec<(String, Vec<u8>)>,
+    model: &StructuralModel,
+    case: &LoadCaseResult,
+    quantity: FemQuantity,
+    title: &str,
+    image: Option<&[u8]>,
+) -> Result<(), String> {
+    append_fem_diagram_with_image(body, images, model, case, quantity, title, image)
+}
+
+fn append_fem_diagram_with_image(
+    body: &mut String,
+    images: &mut Vec<(String, Vec<u8>)>,
+    model: &StructuralModel,
+    case: &LoadCaseResult,
+    quantity: FemQuantity,
+    title: &str,
+    image: Option<&[u8]>,
+) -> Result<(), String> {
     let heading_text = format!("{title}: эпюра {}", quantity.label());
     body.push_str(&heading(&heading_text, 2));
     let rid = images.len() + 2;
     let name = format!("fem_epure_{}.png", rid);
-    images.push((name, render_fem_epure_png(model, case, quantity)?));
+    let bytes = if let Some(png) = image {
+        if png.len() > 16 * 1024 * 1024 || image::guess_format(png).ok() != Some(ImageFormat::Png) {
+            return Err("эпюра Qt для отчёта имеет неверный формат или размер".into());
+        }
+        png.to_vec()
+    } else {
+        render_fem_epure_png(model, case, quantity)?
+    };
+    images.push((name, bytes));
     body.push_str(&fem_image_paragraph(rid, &heading_text));
     let rows = model
         .rods
@@ -423,9 +1660,9 @@ fn append_fem_diagram(
         .map(|(rod, member)| {
             vec![
                 rod.id.clone(),
-                format_number(quantity.value(member.at(0.0))),
-                format_number(quantity.value(member.at(member.length / 2.0))),
-                format_number(quantity.value(member.at(member.length))),
+                report_clean_number(quantity.value(member.at(0.0))),
+                report_clean_number(quantity.value(member.at(member.length / 2.0))),
+                report_clean_number(quantity.value(member.at(member.length))),
             ]
         })
         .collect::<Vec<_>>();
@@ -467,6 +1704,584 @@ fn append_fem_diagram(
         body.push_str(&table(&["Сечение x", quantity.label()], &rows));
     }
     Ok(())
+}
+
+fn has_actual_fem_loads(input: &FemProject) -> bool {
+    input
+        .nodes
+        .iter()
+        .any(|node| node.fx != 0.0 || node.fy != 0.0 || node.mz != 0.0)
+        || input.members.iter().any(|member| {
+            member.qx != 0.0
+                || member.qy != 0.0
+                || member
+                    .point_loads
+                    .iter()
+                    .any(|load| load.fx != 0.0 || load.fy != 0.0 || load.mz != 0.0)
+        })
+}
+
+fn has_fem_diagram(case: &LoadCaseResult, quantity: FemQuantity) -> bool {
+    case.members.iter().any(|member| {
+        (0..=20).any(|i| {
+            quantity
+                .value(member.at(member.length * f64::from(i) / 20.0))
+                .abs()
+                > 1e-10
+        })
+    })
+}
+
+fn append_unified_fem_sections(
+    body: &mut String,
+    images: &mut Vec<(String, Vec<u8>)>,
+    model: &StructuralModel,
+    input: &FemProject,
+    fem: &FemResult,
+    effects: EffectsSelection,
+) -> Result<(), String> {
+    let has_loads = has_actual_fem_loads(input);
+    let force_active = effects.force && has_loads;
+    let thermal_active = effects.thermal && model.rods.iter().any(|rod| rod.temperature.is_some());
+    let kinematic_active = effects.kinematic
+        && model
+            .supports
+            .iter()
+            .any(|support| support.displacement.abs() > 1e-12);
+    if has_loads {
+        body.push_str(page_break());
+        body.push_str(&heading("Грузовая система и опорные реакции", 1));
+        append_global_fem_equilibrium(body, model, input, fem)?;
+        append_fem_reactions(
+            body,
+            model,
+            input,
+            "Реакции грузовой системы",
+            &fem.actual,
+            None,
+        );
+        body.push_str(&heading("Грузовые эпюры на расчётной схеме", 1));
+        for quantity in [FemQuantity::Moment, FemQuantity::Normal, FemQuantity::Shear] {
+            append_unified_fem_diagram(
+                body,
+                images,
+                model,
+                &fem.actual,
+                quantity,
+                &format!("Грузовая эпюра {}", quantity.label()),
+                None,
+            )?;
+        }
+    }
+    if force_active || thermal_active || kinematic_active {
+        let mut unit_heading = false;
+        for unit in &fem.units {
+            let need_moment = (force_active || thermal_active)
+                && has_fem_diagram(&unit.result, FemQuantity::Moment);
+            let need_normal = (force_active || thermal_active)
+                && has_fem_diagram(&unit.result, FemQuantity::Normal);
+            if !need_moment && !need_normal && !kinematic_active {
+                continue;
+            }
+            if !unit_heading {
+                body.push_str(page_break());
+                body.push_str(&heading("Единичные системы искомой точки", 1));
+                body.push_str(&paragraph("Для каждого выбранного направления показана одна единичная система. Её эпюры используются во всех соответствующих силовых и температурных расчётах; реакции — в кинематическом расчёте.", None, false));
+                unit_heading = true;
+            }
+            body.push_str(&heading(
+                &format!("Единичная система {}", unit.component.label()),
+                2,
+            ));
+            if kinematic_active {
+                append_fem_reactions(
+                    body,
+                    model,
+                    input,
+                    "Реакции от единичного воздействия",
+                    &unit.result,
+                    Some(unit.component),
+                );
+            }
+            if need_moment {
+                append_unified_fem_diagram(
+                    body,
+                    images,
+                    model,
+                    &unit.result,
+                    FemQuantity::Moment,
+                    "Единичная эпюра момента m",
+                    Some((input, unit.component)),
+                )?;
+            }
+            if need_normal {
+                append_unified_fem_diagram(
+                    body,
+                    images,
+                    model,
+                    &unit.result,
+                    FemQuantity::Normal,
+                    "Единичная эпюра продольной силы n",
+                    Some((input, unit.component)),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_unified_fem_diagram(
+    body: &mut String,
+    images: &mut Vec<(String, Vec<u8>)>,
+    model: &StructuralModel,
+    case: &LoadCaseResult,
+    quantity: FemQuantity,
+    title: &str,
+    unit: Option<(&FemProject, UnitComponent)>,
+) -> Result<(), String> {
+    if !has_fem_diagram(case, quantity) {
+        return Ok(());
+    }
+    body.push_str(&heading(title, 2));
+    let image = render_fem_epure_png(model, case, quantity)?;
+    let image = if let Some((input, component)) = unit {
+        draw_unit_load_on_epure(model, input, component, image)?
+    } else {
+        image
+    };
+    let rid = images.len() + 2;
+    images.push((format!("diagram_{rid}.png"), image));
+    body.push_str(&fem_image_paragraph(rid, title));
+    let rows = model
+        .rods
+        .iter()
+        .zip(&case.members)
+        .map(|(rod, member)| {
+            vec![
+                rod.id.clone(),
+                format_number(quantity.value(member.at(0.0))),
+                format_number(quantity.value(member.at(member.length / 2.0))),
+                format_number(quantity.value(member.at(member.length))),
+            ]
+        })
+        .collect::<Vec<_>>();
+    body.push_str(&table(&["Стержень", "Начало", "Середина", "Конец"], &rows));
+    Ok(())
+}
+
+fn append_global_fem_equilibrium(
+    body: &mut String,
+    model: &StructuralModel,
+    input: &FemProject,
+    fem: &FemResult,
+) -> Result<(), String> {
+    let reference = model.nodes.first().ok_or("в раме нет точек")?;
+    let x0 = reference.position.x;
+    let y0 = reference.position.y;
+    let mut loads = Vec::new();
+    let mut load_sum = [0.0; 3];
+    let mut reaction_sum = [0.0; 3];
+    let moment = |x: f64, y: f64, fx: f64, fy: f64, mz: f64| (x - x0) * fy - (y - y0) * fx + mz;
+    let mut add_load = |name: String, x: f64, y: f64, fx: f64, fy: f64, mz: f64| {
+        if fx.abs() + fy.abs() + mz.abs() <= 1e-12 {
+            return;
+        }
+        let m = moment(x, y, fx, fy, mz);
+        load_sum[0] += fx;
+        load_sum[1] += fy;
+        load_sum[2] += m;
+        loads.push(vec![
+            name,
+            format_number(fx),
+            format_number(fy),
+            format_number(m),
+        ]);
+    };
+    for (node, data) in model.nodes.iter().zip(&input.nodes) {
+        add_load(
+            format!("Точка {}", node.id),
+            node.position.x,
+            node.position.y,
+            data.fx,
+            data.fy,
+            data.mz,
+        );
+    }
+    for (rod, member) in model.rods.iter().zip(&input.members) {
+        let a = model.nodes[rod.start_node].position;
+        let b = model.nodes[rod.end_node].position;
+        let length = model.rod_length(rod)?;
+        add_load(
+            format!("Стержень {}, q·L", rod.id),
+            (a.x + b.x) / 2.0,
+            (a.y + b.y) / 2.0,
+            member.qx * length,
+            member.qy * length,
+            0.0,
+        );
+        for (index, load) in member.point_loads.iter().enumerate() {
+            add_load(
+                format!("Стержень {}, сила {}", rod.id, index + 1),
+                a.x + (b.x - a.x) * load.xi,
+                a.y + (b.y - a.y) * load.xi,
+                load.fx,
+                load.fy,
+                load.mz,
+            );
+        }
+    }
+    let mut reactions = Vec::new();
+    for ((node, data), value) in model
+        .nodes
+        .iter()
+        .zip(&input.nodes)
+        .zip(&fem.actual.reactions)
+    {
+        if data.support == SupportKind::Free {
+            continue;
+        }
+        let m = moment(
+            node.position.x,
+            node.position.y,
+            value[0],
+            value[1],
+            value[2],
+        );
+        for i in 0..3 {
+            reaction_sum[i] += [value[0], value[1], m][i];
+        }
+        reactions.push(vec![
+            format!("Опора {}", node.id),
+            format_number(value[0]),
+            format_number(value[1]),
+            format_number(m),
+        ]);
+    }
+    body.push_str(&paragraph(
+        &format!("Проверка равновесия всей рамы относительно точки {}. Момент каждого воздействия включает плечо силы и приложенную пару. Глобальные оси: X вправо, Y вверх; положительный Mz против часовой стрелки.", reference.id),
+        None, false,
+    ));
+    body.push_str(&caption("Заданные силы и моменты"));
+    body.push_str(&table(
+        &["Воздействие", "Fₓ", "Fᵧ", "M относительно опоры"],
+        &loads,
+    ));
+    body.push_str(&caption("Реакции в глобальных осях"));
+    body.push_str(&table(
+        &["Опора", "Rₓ", "Rᵧ", "M относительно опоры"],
+        &reactions,
+    ));
+    for (axis, i) in [("ΣFₓ", 0), ("ΣFᵧ", 1), ("ΣMᶻ", 2)] {
+        let residual = reaction_sum[i] + load_sum[i];
+        let residual = if residual.abs() < 1e-8 { 0.0 } else { residual };
+        body.push_str(&calculation_paragraph(&format!(
+            "{axis} = ({}) + ({}) = {}",
+            format_number(reaction_sum[i]),
+            format_number(load_sum[i]),
+            format_number(residual),
+        )));
+    }
+    if fem.stiffness_mode != StiffnessMode::Determinate {
+        body.push_str(&paragraph("Если рама статически неопределима, уравнения равновесия проверяют реакции, найденные МКЭ; для определения всех реакций также требуются условия совместности деформаций.", None, false));
+    }
+    append_component_static_equations(body, model, input)?;
+    Ok(())
+}
+
+struct StaticUnknown {
+    label: String,
+    component: usize,
+    other_component: Option<usize>,
+    node: usize,
+    direction: [f64; 3],
+}
+
+/// Составляет уравнения равновесия после разрезания по внутренним шарнирам.
+/// Для статически определимой системы они образуют квадратную систему относительно
+/// опорных и шарнирных реакций; при лишних связях остаётся проверка всей рамы.
+fn append_component_static_equations(
+    body: &mut String,
+    model: &StructuralModel,
+    input: &FemProject,
+) -> Result<(), String> {
+    if model.rods.iter().any(|rod| rod.is_tie) {
+        body.push_str(&paragraph("Разложение реакций только по уравнениям статики для системы с затяжкой здесь не приводится; реакции и узловой баланс показаны по результату МКЭ.", None, false));
+        return Ok(());
+    }
+    let mut component_of = vec![usize::MAX; model.rods.len()];
+    let mut component_count = 0;
+    for first in 0..model.rods.len() {
+        if component_of[first] != usize::MAX {
+            continue;
+        }
+        let mut stack = vec![first];
+        component_of[first] = component_count;
+        while let Some(index) = stack.pop() {
+            let rod = &model.rods[index];
+            for node in [rod.start_node, rod.end_node] {
+                if model.is_internal_hinge_node(node) {
+                    continue;
+                }
+                for (other, candidate) in model.rods.iter().enumerate() {
+                    if component_of[other] == usize::MAX
+                        && (candidate.start_node == node || candidate.end_node == node)
+                    {
+                        component_of[other] = component_count;
+                        stack.push(other);
+                    }
+                }
+            }
+        }
+        component_count += 1;
+    }
+    if component_count == 0 {
+        return Ok(());
+    }
+    let mut owner = vec![usize::MAX; model.nodes.len()];
+    for (index, rod) in model.rods.iter().enumerate() {
+        for node in [rod.start_node, rod.end_node] {
+            owner[node] = owner[node].min(component_of[index]);
+        }
+    }
+    let reference = model.nodes[0].position;
+    let mut known = vec![[0.0; 3]; component_count];
+    let mut terms = vec![vec![Vec::<String>::new(); 3]; component_count];
+    let mut add_load =
+        |component: usize, label: &str, x: f64, y: f64, fx: f64, fy: f64, mz: f64| {
+            let contribution = [fx, fy, (x - reference.x) * fy - (y - reference.y) * fx + mz];
+            for (axis, value) in contribution.into_iter().enumerate() {
+                known[component][axis] += value;
+                if value.abs() > 1e-10 {
+                    terms[component][axis].push(format!("{label}({})", format_number(value)));
+                }
+            }
+        };
+    for (index, node) in model.nodes.iter().enumerate() {
+        if owner[index] == usize::MAX {
+            continue;
+        }
+        let load = &input.nodes[index];
+        add_load(
+            owner[index],
+            &format!("P_{}", node.id),
+            node.position.x,
+            node.position.y,
+            load.fx,
+            load.fy,
+            load.mz,
+        );
+    }
+    for (index, (rod, member)) in model.rods.iter().zip(&input.members).enumerate() {
+        let a = model.nodes[rod.start_node].position;
+        let b = model.nodes[rod.end_node].position;
+        let length = model.rod_length(rod)?;
+        add_load(
+            component_of[index],
+            &format!("q_{}L", rod.id),
+            (a.x + b.x) / 2.0,
+            (a.y + b.y) / 2.0,
+            member.qx * length,
+            member.qy * length,
+            0.0,
+        );
+        for point in &member.point_loads {
+            add_load(
+                component_of[index],
+                &format!("P_{}({})", rod.id, format_number(point.xi)),
+                a.x + (b.x - a.x) * point.xi,
+                a.y + (b.y - a.y) * point.xi,
+                point.fx,
+                point.fy,
+                point.mz,
+            );
+        }
+    }
+    let mut unknowns = Vec::<StaticUnknown>::new();
+    let mut push_unknown = |node: usize, label: String, direction: [f64; 3]| {
+        unknowns.push(StaticUnknown {
+            label,
+            component: owner[node],
+            other_component: None,
+            node,
+            direction,
+        });
+    };
+    for (index, data) in input.nodes.iter().enumerate() {
+        if owner[index] == usize::MAX {
+            continue;
+        }
+        let id = &model.nodes[index].id;
+        let normal = data.normal_deg.to_radians();
+        match data.support {
+            SupportKind::Free => (),
+            SupportKind::Fixed => {
+                push_unknown(index, format!("R_{}x", id), [1.0, 0.0, 0.0]);
+                push_unknown(index, format!("R_{}y", id), [0.0, 1.0, 0.0]);
+                push_unknown(index, format!("M_{}", id), [0.0, 0.0, 1.0]);
+            }
+            SupportKind::Pin => {
+                push_unknown(index, format!("R_{}x", id), [1.0, 0.0, 0.0]);
+                push_unknown(index, format!("R_{}y", id), [0.0, 1.0, 0.0]);
+            }
+            SupportKind::Roller | SupportKind::Guided => {
+                push_unknown(
+                    index,
+                    format!("R_{}n", id),
+                    [normal.cos(), normal.sin(), 0.0],
+                );
+                if data.support == SupportKind::Guided {
+                    push_unknown(index, format!("M_{}", id), [0.0, 0.0, 1.0]);
+                }
+            }
+        }
+    }
+    for (node, data) in model.nodes.iter().enumerate() {
+        if !model.is_internal_hinge_node(node) {
+            continue;
+        }
+        let mut sides = model
+            .rods
+            .iter()
+            .enumerate()
+            .filter(|(_, rod)| rod.start_node == node || rod.end_node == node)
+            .map(|(index, _)| component_of[index])
+            .collect::<Vec<_>>();
+        sides.sort_unstable();
+        sides.dedup();
+        if sides.len() != 2 {
+            body.push_str(&paragraph("Разделение по шарниру невозможно: смежные стержни не образуют две независимые части. Реакции и узловой баланс показаны по результату МКЭ.", None, false));
+            return Ok(());
+        }
+        for (axis, direction) in [([1.0, 0.0, 0.0], "x"), ([0.0, 1.0, 0.0], "y")] {
+            unknowns.push(StaticUnknown {
+                label: format!("H_{}{direction}", data.id),
+                component: sides[0],
+                other_component: Some(sides[1]),
+                node,
+                direction: axis,
+            });
+        }
+    }
+    let size = component_count * 3;
+    if unknowns.len() != size {
+        body.push_str(&paragraph("Число неизвестных реакций и шарнирных усилий не совпадает с числом независимых уравнений равновесия частей. Реакции определены МКЭ; одного расчёта по статике недостаточно.", None, false));
+        return Ok(());
+    }
+    let mut matrix = vec![vec![0.0; size]; size];
+    let mut rhs = vec![0.0; size];
+    for component in 0..component_count {
+        for axis in 0..3 {
+            rhs[component * 3 + axis] = -known[component][axis];
+        }
+    }
+    for (column, unknown) in unknowns.iter().enumerate() {
+        let p = model.nodes[unknown.node].position;
+        let [fx, fy, mz] = unknown.direction;
+        let coefficients = [
+            fx,
+            fy,
+            (p.x - reference.x) * fy - (p.y - reference.y) * fx + mz,
+        ];
+        for axis in 0..3 {
+            matrix[unknown.component * 3 + axis][column] += coefficients[axis];
+            if let Some(other) = unknown.other_component {
+                matrix[other * 3 + axis][column] -= coefficients[axis];
+            }
+        }
+    }
+    let Some(solution) = solve_static_system(matrix.clone(), rhs) else {
+        body.push_str(&paragraph("Уравнения равновесия частей линейно зависимы. Реакции определены МКЭ; одних уравнений статики недостаточно.", None, false));
+        return Ok(());
+    };
+    body.push_str(&heading(
+        if component_count == 1 {
+            "Определение реакций по уравнениям статики"
+        } else {
+            "Разрезание по внутренним шарнирам и уравнения статики частей"
+        },
+        2,
+    ));
+    if component_count > 1 {
+        body.push_str(&paragraph("В каждом внутреннем шарнире вводятся две неизвестные силы Hₓ и Hᵧ. На соседние части они действуют с противоположными знаками; момент через шарнир не передаётся.", None, false));
+    }
+    for (component, component_terms) in terms.iter().enumerate() {
+        let names = model
+            .rods
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| component_of[*index] == component)
+            .map(|(_, rod)| rod.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        body.push_str(&caption(&format!(
+            "Часть {}: стержни {names}",
+            component + 1
+        )));
+        for (axis, name) in ["ΣFₓ", "ΣFᵧ", "ΣMᶻ"].into_iter().enumerate() {
+            let row = component * 3 + axis;
+            let mut expression = unknowns
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| matrix[row][*index].abs() > 1e-10)
+                .map(|(index, variable)| {
+                    let coefficient = matrix[row][index];
+                    if (coefficient - 1.0).abs() < 1e-10 {
+                        variable.label.clone()
+                    } else if (coefficient + 1.0).abs() < 1e-10 {
+                        format!("−{}", variable.label)
+                    } else {
+                        format!("{}·{}", format_number(coefficient), variable.label)
+                    }
+                })
+                .collect::<Vec<_>>();
+            expression.extend(component_terms[axis].iter().cloned());
+            if expression.is_empty() {
+                expression.push("0".into());
+            }
+            body.push_str(&calculation_paragraph(&format!(
+                "{name}: {} = 0",
+                expression.join(" + ")
+            )));
+        }
+    }
+    let rows = unknowns
+        .iter()
+        .zip(solution)
+        .map(|(unknown, value)| vec![unknown.label.clone(), format_number(value)])
+        .collect::<Vec<_>>();
+    body.push_str(&caption("Решение системы уравнений равновесия"));
+    body.push_str(&table(&["Неизвестная", "Значение"], &rows));
+    Ok(())
+}
+
+fn solve_static_system(mut matrix: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> Option<Vec<f64>> {
+    let size = rhs.len();
+    for column in 0..size {
+        let pivot = (column..size)
+            .max_by(|&a, &b| matrix[a][column].abs().total_cmp(&matrix[b][column].abs()))?;
+        if matrix[pivot][column].abs() < 1e-10 {
+            return None;
+        }
+        matrix.swap(column, pivot);
+        rhs.swap(column, pivot);
+        let scale = matrix[column][column];
+        for value in matrix[column].iter_mut().skip(column) {
+            *value /= scale;
+        }
+        rhs[column] /= scale;
+        let pivot_row = matrix[column].clone();
+        for row in 0..size {
+            if row == column {
+                continue;
+            }
+            let factor = matrix[row][column];
+            for (value, pivot_value) in matrix[row].iter_mut().zip(&pivot_row).skip(column) {
+                *value -= factor * pivot_value;
+            }
+            rhs[row] -= factor * rhs[column];
+        }
+    }
+    Some(rhs)
 }
 
 fn fem_image_paragraph(rid: usize, description: &str) -> String {
@@ -575,6 +2390,16 @@ fn render_fem_epure_png(
             }
             previous = Some(p);
         }
+        let middle = quantity.value(member.at(member.length / 2.0));
+        if middle.abs() > 1e-10 {
+            let p = ordinate_point(0.5, middle);
+            let label = format!("{middle:.2}");
+            let label_at = (
+                (f64::from(p.0) + normal.0 * 13.0).round() as i32,
+                (f64::from(p.1) + normal.1 * 13.0).round() as i32,
+            );
+            draw_text(&mut image, &label, label_at, 2, color);
+        }
         draw_text_centered(
             &mut image,
             &rod.id,
@@ -601,7 +2426,15 @@ fn render_fem_epure_png(
 }
 
 fn render_fem_scheme_png(model: &StructuralModel, input: &FemProject) -> Result<Vec<u8>, String> {
-    let base = render_scheme_png(model)?;
+    render_fem_scheme_png_with_inactive_ties(model, input, &[])
+}
+
+fn render_fem_scheme_png_with_inactive_ties(
+    model: &StructuralModel,
+    input: &FemProject,
+    inactive_ties: &[usize],
+) -> Result<Vec<u8>, String> {
+    let base = render_scheme_png_with_inactive_ties(model, inactive_ties)?;
     let mut image = image::load_from_memory(&base)
         .map_err(|error| format!("не удалось открыть изображение схемы: {error}"))?
         .to_rgb8();
@@ -732,6 +2565,327 @@ fn render_fem_scheme_png(model: &StructuralModel, input: &FemProject) -> Result<
     Ok(bytes.into_inner())
 }
 
+fn render_unified_scheme_png(
+    model: &StructuralModel,
+    input: &FemProject,
+    actual: &LoadCaseResult,
+) -> Result<Vec<u8>, String> {
+    render_unified_scheme_png_with_inactive_ties(model, input, actual, &[])
+}
+
+fn render_method_primary_actions_png(
+    model: &StructuralModel,
+    input: &FemProject,
+    actions: &[ReleasedAction],
+    inactive_ties: &[usize],
+) -> Result<Vec<u8>, String> {
+    let base = render_fem_scheme_png_with_inactive_ties(model, input, inactive_ties)?;
+    let mut image = image::load_from_memory(&base)
+        .map_err(|error| format!("не удалось открыть основную систему: {error}"))?
+        .to_rgb8();
+    let min_x = model
+        .nodes
+        .iter()
+        .map(|n| n.position.x)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = model
+        .nodes
+        .iter()
+        .map(|n| n.position.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = model
+        .nodes
+        .iter()
+        .map(|n| n.position.y)
+        .fold(f64::INFINITY, f64::min);
+    let max_y = model
+        .nodes
+        .iter()
+        .map(|n| n.position.y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let scale = ((REPORT_IMAGE_WIDTH as f64 - 260.0) / (max_x - min_x).max(1.0))
+        .min((REPORT_IMAGE_HEIGHT as f64 - 190.0) / (max_y - min_y).max(1.0));
+    let ox = (REPORT_IMAGE_WIDTH as f64 - (max_x - min_x) * scale) / 2.0;
+    let oy = (REPORT_IMAGE_HEIGHT as f64 - (max_y - min_y) * scale) / 2.0;
+    let colors = [Rgb([27, 105, 163]), Rgb([120, 63, 151]), Rgb([0, 130, 113])];
+    for (index, action) in actions.iter().enumerate() {
+        let color = colors[index % colors.len()];
+        for load in &action.applied {
+            let node = model
+                .nodes
+                .get(load.node)
+                .ok_or("узел заменяющего действия не найден")?;
+            let p = (
+                (ox + (node.position.x - min_x) * scale).round() as i32,
+                (REPORT_IMAGE_HEIGHT as f64 - oy - (node.position.y - min_y) * scale).round()
+                    as i32,
+            );
+            let label = format!("X{} = 1", index + 1);
+            if load.fx.abs() > 1e-10 {
+                let sign = load.fx.signum() as i32;
+                let y = p.1 + (index as i32 % 3 - 1) * 16;
+                draw_report_arrow(&mut image, (p.0 - sign * 65, y), (p.0, y), color, 3);
+                draw_text(&mut image, &label, (p.0 - sign * 55 - 16, y - 25), 2, color);
+            }
+            if load.fy.abs() > 1e-10 {
+                let sign = load.fy.signum() as i32;
+                let x = p.0 + (index as i32 % 3 - 1) * 16;
+                draw_report_arrow(&mut image, (x, p.1 + sign * 65), (x, p.1), color, 3);
+                draw_text(&mut image, &label, (x + 12, p.1 + sign * 30), 2, color);
+            }
+            if load.mz.abs() > 1e-10 {
+                draw_report_moment(&mut image, p, load.mz.signum(), color);
+                draw_text(&mut image, &label, (p.0 + 34, p.1 - 30), 2, color);
+            }
+        }
+    }
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(image)
+        .write_to(&mut bytes, ImageFormat::Png)
+        .map_err(|error| format!("не удалось подготовить основную систему: {error}"))?;
+    Ok(bytes.into_inner())
+}
+
+fn render_unified_scheme_png_with_inactive_ties(
+    model: &StructuralModel,
+    input: &FemProject,
+    actual: &LoadCaseResult,
+    inactive_ties: &[usize],
+) -> Result<Vec<u8>, String> {
+    let base = render_fem_scheme_png_with_inactive_ties(model, input, inactive_ties)?;
+    let mut image = image::load_from_memory(&base)
+        .map_err(|error| format!("не удалось открыть расчётную схему: {error}"))?
+        .to_rgb8();
+    let min_x = model
+        .nodes
+        .iter()
+        .map(|n| n.position.x)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = model
+        .nodes
+        .iter()
+        .map(|n| n.position.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = model
+        .nodes
+        .iter()
+        .map(|n| n.position.y)
+        .fold(f64::INFINITY, f64::min);
+    let max_y = model
+        .nodes
+        .iter()
+        .map(|n| n.position.y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let range_x = (max_x - min_x).max(1.0);
+    let range_y = (max_y - min_y).max(1.0);
+    let scale = ((REPORT_IMAGE_WIDTH as f64 - 260.0) / range_x)
+        .min((REPORT_IMAGE_HEIGHT as f64 - 190.0) / range_y);
+    let ox = (REPORT_IMAGE_WIDTH as f64 - (max_x - min_x) * scale) / 2.0;
+    let oy = (REPORT_IMAGE_HEIGHT as f64 - (max_y - min_y) * scale) / 2.0;
+    let point = |x: f64, y: f64| -> (i32, i32) {
+        (
+            (ox + (x - min_x) * scale).round() as i32,
+            (REPORT_IMAGE_HEIGHT as f64 - oy - (y - min_y) * scale).round() as i32,
+        )
+    };
+    let load_color = Rgb([195, 72, 39]);
+    let reaction_color = Rgb([0, 130, 140]);
+    let axis_color = Rgb([60, 70, 80]);
+    for (node, data) in model.nodes.iter().zip(&input.nodes) {
+        let p = point(node.position.x, node.position.y);
+        if data.fx.abs() > 1e-10 {
+            let sign = data.fx.signum() as i32;
+            draw_report_arrow(&mut image, (p.0 - sign * 55, p.1), p, load_color, 3);
+            draw_text(
+                &mut image,
+                &format!("FX {:.2}", data.fx.abs()),
+                (p.0 - 35, p.1 - 31),
+                2,
+                load_color,
+            );
+        }
+        if data.fy.abs() > 1e-10 {
+            let sign = data.fy.signum() as i32;
+            draw_report_arrow(&mut image, (p.0, p.1 + sign * 55), p, load_color, 3);
+            draw_text(
+                &mut image,
+                &format!("FY {:.2}", data.fy.abs()),
+                (p.0 + 13, p.1 - 28),
+                2,
+                load_color,
+            );
+        }
+        if data.mz.abs() > 1e-10 {
+            draw_report_moment(&mut image, p, data.mz.signum(), load_color);
+            draw_text(
+                &mut image,
+                &format!("M {:.2}", data.mz.abs()),
+                (p.0 + 42, p.1 + 20),
+                2,
+                load_color,
+            );
+        }
+    }
+    for (rod, member) in model.rods.iter().zip(&input.members) {
+        let a = model.nodes[rod.start_node].position;
+        let b = model.nodes[rod.end_node].position;
+        let p0 = point(a.x, a.y);
+        let p1 = point(b.x, b.y);
+        let q = (member.qx, -member.qy);
+        let q_length = q.0.hypot(q.1);
+        if q_length > 1e-10 {
+            let direction = (q.0 / q_length, q.1 / q_length);
+            for i in 1..=7 {
+                let t = f64::from(i) / 8.0;
+                let at = (
+                    (f64::from(p0.0) + f64::from(p1.0 - p0.0) * t).round() as i32,
+                    (f64::from(p0.1) + f64::from(p1.1 - p0.1) * t).round() as i32,
+                );
+                let tail = (
+                    (f64::from(at.0) - direction.0 * 36.0).round() as i32,
+                    (f64::from(at.1) - direction.1 * 36.0).round() as i32,
+                );
+                draw_report_arrow(&mut image, tail, at, load_color, 2);
+            }
+        }
+        for load in &member.point_loads {
+            let at = point(a.x + (b.x - a.x) * load.xi, a.y + (b.y - a.y) * load.xi);
+            let f = (load.fx, -load.fy);
+            let magnitude = f.0.hypot(f.1);
+            if magnitude > 1e-10 {
+                let tail = (
+                    (f64::from(at.0) - f.0 / magnitude * 55.0).round() as i32,
+                    (f64::from(at.1) - f.1 / magnitude * 55.0).round() as i32,
+                );
+                draw_report_arrow(&mut image, tail, at, load_color, 3);
+            }
+            if load.mz.abs() > 1e-10 {
+                draw_report_moment(&mut image, at, load.mz.signum(), load_color);
+            }
+        }
+    }
+    for ((node, data), reaction) in model.nodes.iter().zip(&input.nodes).zip(&actual.reactions) {
+        if data.support == SupportKind::Free {
+            continue;
+        }
+        let p = point(node.position.x, node.position.y);
+        if reaction[0].abs() > 1e-10 {
+            let sign = reaction[0].signum() as i32;
+            let a = (p.0, p.1 + 48);
+            let b = (p.0 + sign * 58, p.1 + 48);
+            draw_line(&mut image, p, a, reaction_color, 1);
+            draw_report_arrow(&mut image, a, b, reaction_color, 3);
+            draw_text(
+                &mut image,
+                &format!("RX {:.2}", reaction[0].abs()),
+                (b.0.min(a.0), b.1 + 9),
+                2,
+                reaction_color,
+            );
+        }
+        if reaction[1].abs() > 1e-10 {
+            let sign = reaction[1].signum() as i32;
+            let a = (p.0 + 55, p.1);
+            let b = (p.0 + 55, p.1 - sign * 58);
+            draw_line(&mut image, p, a, reaction_color, 1);
+            draw_report_arrow(&mut image, a, b, reaction_color, 3);
+            draw_text(
+                &mut image,
+                &format!("RY {:.2}", reaction[1].abs()),
+                (b.0 + 7, b.1),
+                2,
+                reaction_color,
+            );
+        }
+        if reaction[2].abs() > 1e-10 {
+            let center = (p.0 - 65, p.1 + 15);
+            draw_line(&mut image, p, center, reaction_color, 1);
+            draw_report_moment(&mut image, center, reaction[2].signum(), reaction_color);
+            draw_text(
+                &mut image,
+                &format!("M {:.2}", reaction[2].abs()),
+                (center.0 - 25, center.1 + 38),
+                2,
+                reaction_color,
+            );
+        }
+    }
+    let base = (45, REPORT_IMAGE_HEIGHT as i32 - 60);
+    draw_report_arrow(&mut image, base, (base.0 + 65, base.1), axis_color, 3);
+    draw_report_arrow(&mut image, base, (base.0, base.1 - 65), axis_color, 3);
+    draw_text(&mut image, "X", (base.0 + 70, base.1 - 9), 2, axis_color);
+    draw_text(&mut image, "Y", (base.0 - 7, base.1 - 90), 2, axis_color);
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(image)
+        .write_to(&mut bytes, ImageFormat::Png)
+        .map_err(|error| format!("не удалось подготовить схему с реакциями: {error}"))?;
+    Ok(bytes.into_inner())
+}
+
+fn draw_unit_load_on_epure(
+    model: &StructuralModel,
+    input: &FemProject,
+    component: UnitComponent,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let mut image = image::load_from_memory(&bytes)
+        .map_err(|error| format!("не удалось открыть единичную эпюру: {error}"))?
+        .to_rgb8();
+    let target = model
+        .nodes
+        .iter()
+        .find(|n| n.id == input.target_node_id)
+        .ok_or("искомая точка не найдена")?;
+    let min_x = model
+        .nodes
+        .iter()
+        .map(|n| n.position.x)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = model
+        .nodes
+        .iter()
+        .map(|n| n.position.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = model
+        .nodes
+        .iter()
+        .map(|n| n.position.y)
+        .fold(f64::INFINITY, f64::min);
+    let max_y = model
+        .nodes
+        .iter()
+        .map(|n| n.position.y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let scale = ((REPORT_IMAGE_WIDTH as f64 - 300.0) / (max_x - min_x).max(1.0))
+        .min((REPORT_IMAGE_HEIGHT as f64 - 240.0) / (max_y - min_y).max(1.0));
+    let ox = (REPORT_IMAGE_WIDTH as f64 - (max_x - min_x) * scale) / 2.0;
+    let oy = (REPORT_IMAGE_HEIGHT as f64 - (max_y - min_y) * scale) / 2.0;
+    let p = (
+        (ox + (target.position.x - min_x) * scale).round() as i32,
+        (REPORT_IMAGE_HEIGHT as f64 - oy - (target.position.y - min_y) * scale).round() as i32,
+    );
+    let color = Rgb([208, 58, 45]);
+    match component {
+        UnitComponent::X => {
+            draw_report_arrow(&mut image, p, (p.0 + 65, p.1), color, 3);
+            draw_text(&mut image, "1 X", (p.0 + 15, p.1 - 26), 2, color);
+        }
+        UnitComponent::Y => {
+            draw_report_arrow(&mut image, (p.0, p.1 + 65), p, color, 3);
+            draw_text(&mut image, "1 Y", (p.0 + 15, p.1 + 31), 2, color);
+        }
+        UnitComponent::Rotation => {
+            draw_report_moment(&mut image, p, 1.0, color);
+            draw_text(&mut image, "1 M", (p.0 + 40, p.1 + 25), 2, color);
+        }
+    }
+    let mut output = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(image)
+        .write_to(&mut output, ImageFormat::Png)
+        .map_err(|error| format!("не удалось подготовить единичную систему: {error}"))?;
+    Ok(output.into_inner())
+}
+
 /// Создаёт готовый DOCX-отчёт в памяти.
 #[cfg(test)]
 pub fn build_word_report(
@@ -757,7 +2911,16 @@ pub fn build_word_report_with_rounding(
     let kinematic = calculate_kinematic_displacement_components_with_rounding(model, decimals)?;
     let scheme_png = render_scheme_png(model)?;
     let mut document_xml = build_document_xml(
-        model, rigidity, expansion, effects, &results, &thermal, &kinematic,
+        model,
+        rigidity,
+        expansion,
+        effects,
+        DisplacementReportValues {
+            force: &results,
+            thermal: &thermal,
+            kinematic: &kinematic,
+        },
+        None,
     )?;
     if let Some(decimals) = decimals {
         let note = paragraph(&format!("Учебный режим: расчётные ординаты и вклады округлены до {decimals} знаков после запятой. Исходные свойства и коэффициенты сохранены с полной точностью."), None, false);
@@ -779,25 +2942,164 @@ pub fn build_word_report_with_rounding(
     archive.finish()
 }
 
+/// Общий отчёт по рассчитанной системе МКЭ и всем выбранным воздействиям.
+/// Передача эпюр выполняется на копии модели: экспорт не меняет проект.
+pub fn build_unified_word_report_with_rounding(
+    model: &StructuralModel,
+    input: &FemProject,
+    fem: &FemResult,
+    rigidity: Rigidity,
+    expansion: ThermalExpansion,
+    effects: EffectsSelection,
+    decimals: Option<u8>,
+) -> Result<Vec<u8>, String> {
+    build_unified_word_report_with_force_method(
+        model, input, fem, None, rigidity, expansion, effects, decimals,
+    )
+}
+
+/// Общий отчёт с разделом метода сил, когда расчёт основной системы выполнен.
+#[allow(clippy::too_many_arguments)]
+pub fn build_unified_word_report_with_force_method(
+    model: &StructuralModel,
+    input: &FemProject,
+    fem: &FemResult,
+    force_method: Option<&ForceMethodResult>,
+    rigidity: Rigidity,
+    expansion: ThermalExpansion,
+    effects: EffectsSelection,
+    decimals: Option<u8>,
+) -> Result<Vec<u8>, String> {
+    build_unified_word_report_with_force_method_and_diagrams(
+        model,
+        input,
+        fem,
+        force_method,
+        rigidity,
+        expansion,
+        effects,
+        decimals,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_unified_word_report_with_force_method_and_diagrams(
+    model: &StructuralModel,
+    input: &FemProject,
+    fem: &FemResult,
+    force_method: Option<&ForceMethodResult>,
+    rigidity: Rigidity,
+    expansion: ThermalExpansion,
+    effects: EffectsSelection,
+    decimals: Option<u8>,
+    diagrams: &[ForceReportDiagram],
+) -> Result<Vec<u8>, String> {
+    model.validate()?;
+    if !input.is_aligned(model) {
+        return Err("геометрия МКЭ не совпадает с текущей рамой".into());
+    }
+    let displacement_model = fem.apply_to_model_with_rounding(model, input, decimals)?;
+    let force =
+        calculate_displacement_components_with_rounding(&displacement_model, rigidity, decimals)?;
+    let thermal = calculate_thermal_displacement_components_with_rounding(
+        &displacement_model,
+        expansion,
+        decimals,
+    )?;
+    let kinematic =
+        calculate_kinematic_displacement_components_with_rounding(&displacement_model, decimals)?;
+    let mut images = vec![(
+        "frame.png".to_string(),
+        render_unified_scheme_png(&displacement_model, input, &fem.actual)?,
+    )];
+    let mut fem_body = String::new();
+    append_unified_fem_sections(
+        &mut fem_body,
+        &mut images,
+        &displacement_model,
+        input,
+        fem,
+        effects,
+    )?;
+    if let Some(result) = force_method {
+        append_force_method_sections(
+            &mut fem_body,
+            &mut images,
+            model,
+            input,
+            result,
+            false,
+            diagrams,
+        )?;
+    }
+    let mut document_xml = build_document_xml(
+        &displacement_model,
+        rigidity,
+        expansion,
+        effects,
+        DisplacementReportValues {
+            force: &force,
+            thermal: &thermal,
+            kinematic: &kinematic,
+        },
+        Some(&fem_body),
+    )?;
+    if let Some(decimals) = decimals {
+        let note = paragraph(&format!("Учебный режим: расчётные ординаты и вклады округлены до {decimals} знаков после запятой. Исходные свойства и коэффициенты сохранены с полной точностью."), None, false);
+        document_xml = document_xml.replacen("<w:body>", &format!("<w:body>{note}"), 1);
+    }
+    let mut relationships = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+    );
+    for (index, (name, _)) in images.iter().enumerate() {
+        relationships.push_str(&format!(r#"<Relationship Id="rId{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/{}"/>"#, index + 2, name));
+    }
+    relationships.push_str("</Relationships>");
+    let mut archive = StoredZip::default();
+    archive.add("[Content_Types].xml", content_types_xml().as_bytes());
+    archive.add("_rels/.rels", package_relationships_xml().as_bytes());
+    archive.add("docProps/core.xml", core_properties_xml().as_bytes());
+    archive.add("docProps/app.xml", app_properties_xml().as_bytes());
+    archive.add("word/document.xml", document_xml.as_bytes());
+    archive.add("word/_rels/document.xml.rels", relationships.as_bytes());
+    archive.add("word/styles.xml", styles_xml().as_bytes());
+    for (name, image) in images {
+        archive.add(&format!("word/media/{name}"), &image);
+    }
+    archive.finish()
+}
+
+struct DisplacementReportValues<'a> {
+    force: &'a DisplacementComponents,
+    thermal: &'a ThermalDisplacementComponents,
+    kinematic: &'a KinematicDisplacementComponents,
+}
+
 fn build_document_xml(
     model: &StructuralModel,
     rigidity: Rigidity,
     expansion: ThermalExpansion,
     effects: EffectsSelection,
-    force: &DisplacementComponents,
-    thermal: &ThermalDisplacementComponents,
-    kinematic: &KinematicDisplacementComponents,
+    values: DisplacementReportValues<'_>,
+    fem_body: Option<&str>,
 ) -> Result<String, String> {
+    let DisplacementReportValues {
+        force,
+        thermal,
+        kinematic,
+    } = values;
     let has_unit = |select: fn(&crate::Rod) -> &Diagram| {
         model
             .rods
             .iter()
             .any(|rod| *select(rod) != Diagram::default())
     };
-    let has_load = model
-        .rods
-        .iter()
-        .any(|rod| rod.load_diagram != Diagram::default());
+    let has_load = model.rods.iter().any(|rod| {
+        rod.load_diagram != Diagram::default()
+            || rod.normal_diagram != Diagram::default()
+            || rod.shear_diagram != Diagram::default()
+    });
     let has_temperature = model.rods.iter().any(|rod| rod.temperature.is_some());
     let has_support_motion = model
         .supports
@@ -805,7 +3107,9 @@ fn build_document_xml(
         .any(|support| support.displacement.abs() > 1e-12);
     let selected = [
         EffectsSelection {
-            force: effects.force && has_load && has_unit(|r| &r.unit_x_diagram),
+            force: effects.force
+                && has_load
+                && (has_unit(|r| &r.unit_x_diagram) || has_unit(|r| &r.unit_normal_x_diagram)),
             thermal: effects.thermal
                 && has_temperature
                 && (has_unit(|r| &r.unit_x_diagram) || has_unit(|r| &r.unit_normal_x_diagram)),
@@ -817,7 +3121,9 @@ fn build_document_xml(
                     .any(|s| s.unit_x_reaction.abs() > 1e-12),
         },
         EffectsSelection {
-            force: effects.force && has_load && has_unit(|r| &r.unit_y_diagram),
+            force: effects.force
+                && has_load
+                && (has_unit(|r| &r.unit_y_diagram) || has_unit(|r| &r.unit_normal_y_diagram)),
             thermal: effects.thermal
                 && has_temperature
                 && (has_unit(|r| &r.unit_y_diagram) || has_unit(|r| &r.unit_normal_y_diagram)),
@@ -829,7 +3135,10 @@ fn build_document_xml(
                     .any(|s| s.unit_y_reaction.abs() > 1e-12),
         },
         EffectsSelection {
-            force: effects.force && has_load && has_unit(|r| &r.unit_rotation_diagram),
+            force: effects.force
+                && has_load
+                && (has_unit(|r| &r.unit_rotation_diagram)
+                    || has_unit(|r| &r.unit_normal_rotation_diagram)),
             thermal: effects.thermal
                 && has_temperature
                 && (has_unit(|r| &r.unit_rotation_diagram)
@@ -921,6 +3230,12 @@ fn build_document_xml(
     body.push_str(&heading("Исходные данные", 1));
     if force_present {
         let description = if model
+            .rods
+            .iter()
+            .any(|rod| rod.stiffness_preset_id.is_some())
+        {
+            "Назначенные наборы E/A/I задают EI = E·I и EA = E·A. Без отметки «Задано численно» E = kₑ·E₀; с отметкой E задано числом. Прежние наборы EI сохраняются для стержней без нового назначения.".to_string()
+        } else if model
             .rods
             .iter()
             .any(|rod| rod.rigidity_preset_id.is_some())
@@ -1030,6 +3345,9 @@ fn build_document_xml(
     ));
     body.push_str(image_paragraph());
     body.push_str(&caption("Рисунок 1  Геометрия рамы и размеры стержней"));
+    if let Some(fem_body) = fem_body {
+        body.push_str(fem_body);
+    }
 
     if force_present {
         body.push_str(&heading(
@@ -1516,7 +3834,7 @@ fn combined_value(
     }
     let mut terms = Vec::new();
     if effects.force && force_numeric.is_none() && force.numerator.abs() > 1.0e-12 {
-        terms.push(crate::format_symbolic_force(force.numerator));
+        terms.push(force.formatted_symbolic_part());
     }
     if effects.thermal && thermal_numeric.is_none() && thermal.coefficient.abs() > 1.0e-12 {
         terms.push(format!("α · {}", format_number(thermal.coefficient)));
@@ -1702,14 +4020,14 @@ fn final_result_paragraph(text: &str) -> String {
 
 fn calculation_paragraph(text: &str) -> String {
     format!(
-        r#"<m:oMathPara><m:oMathParaPr><m:jc m:val="left"/></m:oMathParaPr><m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>{}</m:t></m:r></m:oMath></m:oMathPara>"#,
+        r#"<w:p><w:pPr><w:spacing w:before="80" w:after="80"/></w:pPr><w:r><w:t>{}</w:t></w:r></w:p>"#,
         xml_escape(text)
     )
 }
 
 fn math_paragraph(text: &str) -> String {
     format!(
-        r#"<m:oMathPara><m:oMathParaPr><m:jc m:val="centerGroup"/></m:oMathParaPr><m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>{}</m:t></m:r></m:oMath></m:oMathPara>"#,
+        r#"<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="80" w:after="80"/></w:pPr><w:r><w:t>{}</w:t></w:r></w:p>"#,
         xml_escape(text)
     )
 }
@@ -1801,6 +4119,13 @@ fn styles_xml() -> &'static str {
 }
 
 fn render_scheme_png(model: &StructuralModel) -> Result<Vec<u8>, String> {
+    render_scheme_png_with_inactive_ties(model, &[])
+}
+
+fn render_scheme_png_with_inactive_ties(
+    model: &StructuralModel,
+    inactive_ties: &[usize],
+) -> Result<Vec<u8>, String> {
     let mut image = RgbImage::from_pixel(
         REPORT_IMAGE_WIDTH,
         REPORT_IMAGE_HEIGHT,
@@ -1848,11 +4173,39 @@ fn render_scheme_png(model: &StructuralModel) -> Result<Vec<u8>, String> {
     let dimension = Rgb([95, 105, 115]);
     let accent = Rgb([230, 169, 25]);
 
-    for rod in &model.rods {
+    for (rod_index, rod) in model.rods.iter().enumerate() {
         let start_node = &model.nodes[rod.start_node];
         let end_node = &model.nodes[rod.end_node];
         let a = map(start_node.position.x, start_node.position.y);
         let b = map(end_node.position.x, end_node.position.y);
+        if inactive_ties.contains(&rod_index) {
+            let inactive_ink = Rgb([148, 155, 164]);
+            for segment in 0..18 {
+                if segment % 2 == 0 {
+                    let at = |t: f64| {
+                        (
+                            (f64::from(a.0) + f64::from(b.0 - a.0) * t).round() as i32,
+                            (f64::from(a.1) + f64::from(b.1 - a.1) * t).round() as i32,
+                        )
+                    };
+                    draw_line(
+                        &mut image,
+                        at(f64::from(segment) / 18.0),
+                        at(f64::from(segment + 1) / 18.0),
+                        inactive_ink,
+                        2,
+                    );
+                }
+            }
+            draw_text_centered(
+                &mut image,
+                &format!("{} OFF", rod.id),
+                ((a.0 + b.0) / 2, (a.1 + b.1) / 2 - 18),
+                2,
+                inactive_ink,
+            );
+            continue;
+        }
         draw_line(&mut image, a, b, ink, 4);
 
         let dx = (b.0 - a.0) as f64;
@@ -1994,6 +4347,59 @@ fn draw_line(image: &mut RgbImage, start: (i32, i32), end: (i32, i32), color: Rg
     }
 }
 
+fn draw_report_arrow(
+    image: &mut RgbImage,
+    start: (i32, i32),
+    end: (i32, i32),
+    color: Rgb<u8>,
+    width: i32,
+) {
+    draw_line(image, start, end, color, width);
+    let dx = f64::from(end.0 - start.0);
+    let dy = f64::from(end.1 - start.1);
+    let length = dx.hypot(dy);
+    if length <= 1e-8 {
+        return;
+    }
+    let ux = dx / length;
+    let uy = dy / length;
+    for sign in [-1.0, 1.0] {
+        let wing = (
+            (f64::from(end.0) - ux * 12.0 + sign * uy * 6.0).round() as i32,
+            (f64::from(end.1) - uy * 12.0 - sign * ux * 6.0).round() as i32,
+        );
+        draw_line(image, end, wing, color, width);
+    }
+}
+
+fn draw_report_moment(image: &mut RgbImage, center: (i32, i32), sign: f64, color: Rgb<u8>) {
+    let radius = 30.0;
+    let first = -2.4_f64;
+    let step = sign * 4.5 / 28.0;
+    let at = |angle: f64| -> (i32, i32) {
+        (
+            (f64::from(center.0) + radius * angle.cos()).round() as i32,
+            (f64::from(center.1) + radius * angle.sin()).round() as i32,
+        )
+    };
+    for i in 1..=28 {
+        draw_line(
+            image,
+            at(first + step * f64::from(i - 1)),
+            at(first + step * f64::from(i)),
+            color,
+            3,
+        );
+    }
+    draw_report_arrow(
+        image,
+        at(first + step * 27.0),
+        at(first + step * 28.0),
+        color,
+        3,
+    );
+}
+
 fn draw_filled_circle(image: &mut RgbImage, center: (i32, i32), radius: i32, color: Rgb<u8>) {
     for y in -radius..=radius {
         for x in -radius..=radius {
@@ -2102,6 +4508,7 @@ fn glyph(character: char) -> [u8; 7] {
         'Y' => [17, 17, 10, 4, 4, 4, 4],
         'Z' => [31, 1, 2, 4, 8, 16, 31],
         '-' => [0, 0, 0, 31, 0, 0, 0],
+        '=' => [0, 0, 31, 0, 31, 0, 0],
         '.' => [0, 0, 0, 0, 0, 12, 12],
         ',' => [0, 0, 0, 0, 0, 12, 8],
         '/' => [1, 2, 2, 4, 8, 8, 16],
@@ -2210,6 +4617,7 @@ fn crc32(data: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use crate::fem::{FemProject, SupportKind};
+    use crate::force_method::{ForceMethodRequest, HingeCut, SupportRelease};
     use crate::{
         DiagramKind, FiberSide, Node, Ordinate, Point, Rod, SupportDirection, SupportMotion,
     };
@@ -2248,6 +4656,403 @@ mod tests {
         }
     }
 
+    #[test]
+    fn force_method_report_contains_schemes_equations_products_and_checks() {
+        let model = model();
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[1].support = SupportKind::Roller;
+        input.nodes[1].normal_deg = 90.0;
+        input.nodes[1].fy = -5.0;
+        input.members[0].ea = 1000.0;
+        input.members[0].ei = 10.0;
+        let result = crate::force_method::calculate(
+            &model,
+            &input,
+            &ForceMethodRequest {
+                support_releases: vec![SupportRelease {
+                    node_id: "B".into(),
+                    primary_support: SupportKind::Free,
+                    primary_normal_deg: 90.0,
+                }],
+                include_axial: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(result.redundants[0].abs() > 1.0);
+        let bytes = build_force_method_word_report(&model, &input, &result).unwrap();
+        assert_valid_docx_parts(&bytes);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        for expected in [
+            "Исходная схема",
+            "Основная система",
+            "Единичные заменяющие системы",
+            "Канонические уравнения",
+            "Перемножение эпюр",
+            "Решение канонической системы",
+            "Итоговые реакции",
+            "Проверки",
+        ] {
+            assert!(xml.contains(expected), "{expected} отсутствует в отчёте");
+        }
+        let reaction_section = xml.split("Итоговые реакции опор").nth(1).unwrap();
+        let reaction_table = &reaction_section[..reaction_section.find("</w:tbl>").unwrap()];
+        let expected_reaction = format!(
+            "<w:t xml:space=\"preserve\">{}</w:t>",
+            format_number(result.final_case.reactions[1][1])
+        );
+        assert!(
+            reaction_table.contains(&expected_reaction),
+            "в отчёте реакция освобождённой опоры должна совпадать с расчётом ядра"
+        );
+        assert!(
+            archive
+                .file_names()
+                .filter_map(Result::ok)
+                .filter(|name| name.ends_with(".png"))
+                .count()
+                >= 4
+        );
+
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 2, Rgb([12, 34, 56])))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let custom = build_force_method_word_report_with_diagrams(
+            &model,
+            &input,
+            &result,
+            &[ForceReportDiagram {
+                stage: 0,
+                unit_case: 0,
+                field: 0,
+                png: png.clone(),
+            }],
+        )
+        .unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(&custom)).unwrap();
+        let found = (0..archive.len()).any(|index| {
+            let mut part = archive.by_index(index).unwrap();
+            if !part.name().unwrap().ends_with(".png") {
+                return false;
+            }
+            let mut bytes = Vec::new();
+            part.read_to_end(&mut bytes).unwrap();
+            bytes == png
+        });
+        assert!(
+            found,
+            "Qt-изображение эпюры должно входить в DOCX без перерисовки"
+        );
+
+        let mut three_unknowns = result.clone();
+        three_unknowns.educational_rounding = false;
+        three_unknowns.equations = [
+            ([4.0, 1.0, 1.0], -9.0),
+            ([1.0, 3.0, 1.0], -10.0),
+            ([1.0, 1.0, 2.0], -9.0),
+        ]
+        .into_iter()
+        .map(
+            |(coefficients, free_term)| crate::force_method::CanonicalEquation {
+                coefficients: coefficients.to_vec(),
+                free_term,
+                result: 0.0,
+                residual: 0.0,
+            },
+        )
+        .collect();
+        three_unknowns.redundants = vec![1.0, 2.0, 3.0];
+        let steps = method_gaussian_details(&three_unknowns).unwrap();
+        assert!(
+            steps.contains("7 − (1)·X3 = 7 − (3) = 4"),
+            "при нескольких вычитаниях обратный ход должен показывать текущую правую часть"
+        );
+    }
+
+    #[test]
+    fn force_method_report_preserves_small_nonzero_integrals() {
+        let model = model();
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[1].support = SupportKind::Roller;
+        input.nodes[1].normal_deg = 90.0;
+        input.nodes[1].fy = -5.0;
+        input.members[0].ei = 1e12;
+        let result = crate::force_method::calculate(
+            &model,
+            &input,
+            &ForceMethodRequest {
+                support_releases: vec![SupportRelease {
+                    node_id: "B".into(),
+                    primary_support: SupportKind::Free,
+                    primary_normal_deg: 90.0,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            result.terms[0][0][0].total.abs() > 0.0 && result.terms[0][0][0].total.abs() < 1e-8
+        );
+        let details = method_piecewise_product_details(
+            &result.unit_cases[0].members[0],
+            &result.unit_cases[0].members[0],
+            0,
+            &result.terms[0][0][0],
+            &MethodProductContext {
+                model: &model,
+                input: &input,
+                scale: result.flexibility_scale,
+                include_axial: result.used_axial,
+                educational: result.educational_rounding,
+            },
+        )
+        .unwrap();
+        assert!(details.contains("Стержень"));
+        assert!(
+            details.contains("e-"),
+            "малый интеграл должен быть записан явно"
+        );
+    }
+
+    #[test]
+    fn unified_report_includes_method_before_displacements() {
+        let model = model();
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.target_node_id = "B".into();
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[1].support = SupportKind::Roller;
+        input.nodes[1].normal_deg = 90.0;
+        input.nodes[1].fy = -5.0;
+        input.members[0].ea = 1000.0;
+        input.members[0].ei = 10.0;
+        let fem = input.solve(&model).unwrap();
+        let method = crate::force_method::calculate(
+            &model,
+            &input,
+            &ForceMethodRequest {
+                support_releases: vec![SupportRelease {
+                    node_id: "B".into(),
+                    primary_support: SupportKind::Free,
+                    primary_normal_deg: 90.0,
+                }],
+                include_axial: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bytes = build_unified_word_report_with_force_method(
+            &model,
+            &input,
+            &fem,
+            Some(&method),
+            Rigidity::Symbolic,
+            ThermalExpansion::Symbolic,
+            EffectsSelection {
+                force: true,
+                thermal: false,
+                kinematic: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert_valid_docx_parts(&bytes);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("Грузовые эпюры на расчётной схеме"));
+        let method_pos = xml.find("Расчёт методом сил").unwrap();
+        let displacement_pos = xml.find("Расчёт силовых перемещений").unwrap();
+        assert!(method_pos < displacement_pos);
+        assert!(xml.contains("Канонические уравнения"));
+        assert!(!xml.contains("1. Исходная схема"));
+    }
+
+    #[test]
+    fn force_method_report_handles_complex_hinge_cut() {
+        let mut model = StructuralModel {
+            nodes: [(0.0, 0.0), (2.0, 0.0), (4.0, 0.0), (2.0, 2.0)]
+                .into_iter()
+                .zip(["A", "B", "C", "D"])
+                .map(|((x, y), id)| Node {
+                    id: id.into(),
+                    position: Point { x, y },
+                })
+                .collect(),
+            rods: vec![
+                Rod::blank("AB".into(), 0, 1),
+                Rod::blank("BC".into(), 1, 2),
+                Rod::blank("BD".into(), 1, 3),
+            ],
+            target_node: 1,
+            ..Default::default()
+        };
+        model.rods[1].release_start_moment = true;
+        model.rods[2].release_start_moment = true;
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.nodes[0].support = SupportKind::Pin;
+        input.nodes[2].support = SupportKind::Fixed;
+        input.nodes[3].support = SupportKind::Pin;
+        input.nodes[1].fy = -10.0;
+        for member in &mut input.members {
+            member.ea = 1000.0;
+            member.ei = 100.0;
+        }
+        let result = crate::force_method::calculate(
+            &model,
+            &input,
+            &ForceMethodRequest {
+                hinge_cuts: vec![HingeCut {
+                    node_id: "B".into(),
+                    separated_rods: vec!["BC".into()],
+                }],
+                include_axial: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bytes = build_force_method_word_report(&model, &input, &result).unwrap();
+        assert_valid_docx_parts(&bytes);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("B·разрез"));
+        assert!(xml.contains("разрез X"));
+        assert!(xml.contains("разрез Y"));
+    }
+
+    #[test]
+    fn force_method_report_marks_released_tie_and_opposite_unit_forces() {
+        let positions = [
+            (0.0, 0.0),
+            (0.0, 1.5),
+            (0.0, 3.0),
+            (4.0, 3.0),
+            (4.0, 1.5),
+            (4.0, 0.0),
+        ];
+        let mut model = StructuralModel {
+            nodes: positions
+                .into_iter()
+                .zip(["A", "D", "B", "C", "E", "F"])
+                .map(|((x, y), id)| Node {
+                    id: id.into(),
+                    position: Point { x, y },
+                })
+                .collect(),
+            rods: [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (1, 4)]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (start, end))| Rod::blank(format!("R{index}"), start, end))
+                .collect(),
+            target_node: 2,
+            ..Default::default()
+        };
+        model.rods[5].is_tie = true;
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.nodes[0].support = SupportKind::Pin;
+        input.nodes[5].support = SupportKind::Roller;
+        input.nodes[1].fx = -10.0;
+        input.nodes[4].fx = 10.0;
+        for member in &mut input.members[..5] {
+            member.ea = 1000.0;
+            member.ei = 100.0;
+        }
+        let result = crate::force_method::calculate(
+            &model,
+            &input,
+            &ForceMethodRequest {
+                tie_releases: vec!["R5".into()],
+                include_axial: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bytes = build_force_method_word_report(&model, &input, &result).unwrap();
+        assert_valid_docx_parts(&bytes);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("Затяжка R5 (D–E) снята"));
+        assert!(xml.contains("затяжка снята"));
+        assert!(xml.contains("R5: затяжка"));
+        assert!(xml.contains("<w:t xml:space=\"preserve\">-1</w:t>"));
+        assert!(xml.contains("<w:t xml:space=\"preserve\">1</w:t>"));
+    }
+
+    #[test]
+    fn force_method_educational_report_shows_scaled_piece_integrals() {
+        let model = model();
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[1].support = SupportKind::Roller;
+        input.nodes[1].normal_deg = 90.0;
+        input.nodes[1].fy = -5.0;
+        input.members[0].ea = 1000.0;
+        input.members[0].ei = 1.0e6;
+        input.members[0].point_loads.push(crate::fem::PointLoad {
+            xi: 0.5,
+            fx: 0.0,
+            fy: -2.0,
+            mz: 0.0,
+        });
+        let result = crate::force_method::calculate(
+            &model,
+            &input,
+            &ForceMethodRequest {
+                support_releases: vec![SupportRelease {
+                    node_id: "B".into(),
+                    primary_support: SupportKind::Free,
+                    primary_normal_deg: 90.0,
+                }],
+                educational_rounding: true,
+                include_axial: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(result.terms[0][1][0].parts.len() >= 2);
+        let bytes = build_force_method_word_report(&model, &input, &result).unwrap();
+        assert_valid_docx_parts(&bytes);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("EI_ref"));
+        assert!(xml.contains("до округления"));
+        assert!(xml.contains("суммарный записанный вклад"));
+    }
+
     fn zero() -> Diagram {
         Diagram::new(
             DiagramKind::Linear,
@@ -2281,6 +5086,7 @@ mod tests {
                 release_start_moment: false,
                 release_end_moment: false,
                 rigidity_preset_id: None,
+                stiffness_preset_id: None,
                 thermal_preset_id: None,
                 rigidity_factor: 1.0,
                 section_height: 0.5,
@@ -2307,6 +5113,7 @@ mod tests {
             target_node: 1,
             local_axis_mode: crate::LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
+            stiffness_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),
         }
@@ -2408,6 +5215,7 @@ mod tests {
             numerator: 6.0,
             numeric_part: 0.0,
             rigidity: Rigidity::Symbolic,
+            symbolic_base: "EI",
         };
         let thermal = ThermalCalculationResult {
             contributions: Vec::new(),
@@ -2450,6 +5258,7 @@ mod tests {
             numerator: 6.0,
             numeric_part: 0.5,
             rigidity: Rigidity::Symbolic,
+            symbolic_base: "EI",
         };
         let thermal = ThermalCalculationResult {
             contributions: vec![],
@@ -2492,6 +5301,7 @@ mod tests {
             numerator: 6.0,
             numeric_part: 0.0,
             rigidity: Rigidity::numeric(2.0).unwrap(),
+            symbolic_base: "EI",
         };
         let thermal = ThermalCalculationResult {
             contributions: Vec::new(),
@@ -2614,6 +5424,189 @@ mod tests {
         assert!(report
             .windows("Рама статически определима".len())
             .any(|w| w == "Рама статически определима".as_bytes()));
+    }
+
+    #[test]
+    fn unified_report_shares_unit_systems_across_all_displacement_effects() {
+        let mut model = model();
+        model.rods[0].temperature = Some(crate::TemperatureLoad {
+            upper_or_left: 30.0,
+            lower_or_right: 10.0,
+        });
+        model.supports.push(SupportMotion {
+            node: 0,
+            direction: SupportDirection::Horizontal,
+            normal_deg: 90.0,
+            displacement: 0.1,
+            unit_x_reaction: 0.0,
+            unit_y_reaction: 0.0,
+            unit_rotation_reaction: 0.0,
+        });
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.target_node_id = "B".into();
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[1].fy = -1.0;
+        input.members[0].ea = 1000.0;
+        input.members[0].ei = 10.0;
+        let fem = input.solve(&model).unwrap();
+        let bytes = build_unified_word_report_with_rounding(
+            &model,
+            &input,
+            &fem,
+            Rigidity::Symbolic,
+            ThermalExpansion::Symbolic,
+            EffectsSelection {
+                force: true,
+                thermal: true,
+                kinematic: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert_valid_docx_parts(&bytes);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        for heading in [
+            "Грузовые эпюры на расчётной схеме",
+            "Расчёт силовых перемещений",
+            "Расчёт температурных перемещений",
+            "Расчёт кинематических перемещений",
+        ] {
+            assert!(xml.contains(heading), "отсутствует раздел {heading}");
+        }
+        for direction in ["X", "Y", "φ"] {
+            assert_eq!(
+                xml.matches(&format!("Единичная система {direction}"))
+                    .count(),
+                1
+            );
+        }
+        assert!(xml.contains("Горизонтальное перемещение"));
+        assert!(xml.contains("Вертикальное перемещение"));
+        assert!(xml.contains("Поворот точки"));
+        assert!(!xml.contains("m:oMathPara"));
+    }
+
+    #[test]
+    fn unified_report_includes_only_selected_unit_direction_for_axial_load() {
+        let model = model();
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.target_node_id = "B".into();
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[1].fx = 1.0;
+        input.units.y = false;
+        input.units.rotation = false;
+        input.members[0].ea = 1000.0;
+        input.members[0].ei = 10.0;
+        let fem = input.solve(&model).unwrap();
+        let bytes = build_unified_word_report_with_rounding(
+            &model,
+            &input,
+            &fem,
+            Rigidity::Symbolic,
+            ThermalExpansion::Symbolic,
+            EffectsSelection {
+                force: true,
+                thermal: false,
+                kinematic: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert_valid_docx_parts(&bytes);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("Единичная система X"));
+        assert!(!xml.contains("Единичная система Y"));
+        assert!(!xml.contains("Единичная система φ"));
+        assert!(xml.contains("Горизонтальное перемещение"));
+        assert!(!xml.contains("Вертикальное перемещение"));
+
+        input.units.x = false;
+        let load_only = input.solve(&model).unwrap();
+        let bytes = build_unified_word_report_with_rounding(
+            &model,
+            &input,
+            &load_only,
+            Rigidity::Symbolic,
+            ThermalExpansion::Symbolic,
+            EffectsSelection {
+                force: true,
+                thermal: false,
+                kinematic: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert_valid_docx_parts(&bytes);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert!(xml.contains("Грузовые эпюры на расчётной схеме"));
+        assert!(!xml.contains("Единичная система X"));
+        assert!(!xml.contains("Горизонтальное перемещение"));
+    }
+
+    #[test]
+    fn statics_report_splits_hinged_beam_and_solves_support_reactions() {
+        let mut model = model();
+        model.nodes.push(Node {
+            id: "C".into(),
+            position: Point { x: 4.0, y: 0.0 },
+        });
+        model.rods[0].release_end_moment = true;
+        let mut second = model.rods[0].clone();
+        second.id = "BC".into();
+        second.start_node = 1;
+        second.end_node = 2;
+        second.release_end_moment = false;
+        model.rods.push(second);
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[2].support = SupportKind::Roller;
+        input.target_node_id = "C".into();
+        input.units.rotation = false;
+        input.members[0].point_loads.push(crate::fem::PointLoad {
+            xi: 0.5,
+            fx: 0.0,
+            fy: -4.0,
+            mz: 0.0,
+        });
+        input.members[1].point_loads.push(crate::fem::PointLoad {
+            xi: 0.5,
+            fx: 0.0,
+            fy: -10.0,
+            mz: 0.0,
+        });
+        let mut body = String::new();
+        append_component_static_equations(&mut body, &model, &input).unwrap();
+        for expected in ["Часть 1", "Часть 2", "H_By", "R_Ay", "R_Cn"] {
+            assert!(body.contains(expected), "{expected} отсутствует");
+        }
+        assert!(body.contains("<w:t xml:space=\"preserve\">9</w:t>"));
+        assert!(body.contains("<w:t xml:space=\"preserve\">14</w:t>"));
+        assert!(body.contains("<w:t xml:space=\"preserve\">5</w:t>"));
+        let fem = input.solve(&model).unwrap();
+        assert!((fem.actual.reactions[0][1] - 9.0).abs() < 1e-8);
+        assert!((fem.actual.reactions[0][2] - 14.0).abs() < 1e-8);
+        assert!((fem.actual.reactions[2][1] - 5.0).abs() < 1e-8);
     }
 
     #[test]

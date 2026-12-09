@@ -161,6 +161,9 @@ pub struct FemResult {
 pub enum StiffnessMode {
     /// Полная матрица жёсткости с заданными численными EA и EI.
     Numeric,
+    /// Общий E₀ не задан: усилия рассчитаны по kₑA и kₑI, а
+    /// перемещения являются коэффициентами при 1/E₀.
+    Relative,
     /// Усилия статически определимой рамы; масштаб жёсткости не влияет на них.
     Determinate,
 }
@@ -204,17 +207,9 @@ impl FemResult {
                 .find(|u| u.component == component)
                 .map(|u| &u.result)
         };
-        let x = find(UnitComponent::X).ok_or("Включите единичную систему X")?;
-        let y = find(UnitComponent::Y).ok_or("Включите единичную систему Y")?;
+        let x = find(UnitComponent::X);
+        let y = find(UnitComponent::Y);
         let rotation = find(UnitComponent::Rotation);
-        let target = model
-            .nodes
-            .iter()
-            .position(|node| node.id == input.target_node_id)
-            .ok_or("Искомая точка МКЭ не найдена в раме")?;
-        if rotation.is_none() && !model.is_internal_hinge_node(target) {
-            return Err("Включите единичную систему φ".into());
-        }
         let mut supports = Vec::new();
         for (node, data) in input.nodes.iter().enumerate() {
             let mut directions = Vec::new();
@@ -269,8 +264,8 @@ impl FemResult {
                     direction,
                     normal_deg: data.normal_deg,
                     displacement,
-                    unit_x_reaction: projection(x),
-                    unit_y_reaction: projection(y),
+                    unit_x_reaction: x.map_or(0.0, projection),
+                    unit_y_reaction: y.map_or(0.0, projection),
                     unit_rotation_reaction: rotation.map_or(0.0, projection),
                 });
             }
@@ -333,18 +328,14 @@ impl FemResult {
                 .find(|u| u.component == component)
                 .map(|u| &u.result)
         };
-        let x = find(UnitComponent::X).ok_or("Для передачи включите единичную систему X")?;
-        let y = find(UnitComponent::Y).ok_or("Для передачи включите единичную систему Y")?;
+        let x = find(UnitComponent::X);
+        let y = find(UnitComponent::Y);
         let target_index = model
             .nodes
             .iter()
             .position(|n| n.id == input.target_node_id)
             .ok_or("Искомая точка МКЭ не найдена в раме")?;
-        let target_is_hinge = model.is_internal_hinge_node(target_index);
         let rotation = find(UnitComponent::Rotation);
-        if rotation.is_none() && !target_is_hinge {
-            return Err("Для передачи включите единичную систему φ".into());
-        }
         let mut updated = model.clone();
         updated.target_node = target_index;
         for (i, rod) in updated.rods.iter_mut().enumerate() {
@@ -362,12 +353,12 @@ impl FemResult {
             rod.shear_diagram = linear_diagram(actual.at(0.0).q, actual.at(actual.length).q)?;
             for (case, m, n) in [
                 (
-                    Some(&x.members[i]),
+                    x.map(|result| &result.members[i]),
                     &mut rod.unit_x_diagram,
                     &mut rod.unit_normal_x_diagram,
                 ),
                 (
-                    Some(&y.members[i]),
+                    y.map(|result| &result.members[i]),
                     &mut rod.unit_y_diagram,
                     &mut rod.unit_normal_y_diagram,
                 ),
@@ -386,8 +377,14 @@ impl FemResult {
                     *n = Diagram::default();
                 }
             }
-            if self.stiffness_mode == StiffnessMode::Numeric && !rod.is_tie {
-                let ei = input.members[i].ei;
+            if self.stiffness_mode == StiffnessMode::Numeric
+                && !rod.is_tie
+                && rod.rigidity_preset_id.is_none()
+                && rod.stiffness_preset_id.is_none()
+            {
+                let ei = model
+                    .effective_member_ei(&model.rods[i], input.members[i].ei)?
+                    .0;
                 let id = if let Some(p) = updated.rigidity_presets.iter().find(|p| {
                     p.value.numeric
                         && p.value
@@ -699,7 +696,33 @@ impl FemProject {
     }
 
     pub fn solve(&self, model: &StructuralModel) -> Result<FemResult, String> {
-        validate_geometry(model)?;
+        self.solve_internal(model, false, &[])
+    }
+
+    /// Расчёт временной основной системы метода сил. Разрез шарнира создаёт
+    /// два разных узла в одной точке, поэтому только здесь допустимы совпадающие
+    /// координаты. В пользовательском проекте обычная проверка сохраняется.
+    pub fn solve_primary_temporary(&self, model: &StructuralModel) -> Result<FemResult, String> {
+        self.solve_internal(model, true, &[])
+    }
+
+    /// Временная основная система: удалённая затяжка остаётся в списке
+    /// стержней для сопоставления эпюр, но не создаёт связи между узлами.
+    pub fn solve_primary_without_ties(
+        &self,
+        model: &StructuralModel,
+        inactive_ties: &[usize],
+    ) -> Result<FemResult, String> {
+        self.solve_internal(model, true, inactive_ties)
+    }
+
+    fn solve_internal(
+        &self,
+        model: &StructuralModel,
+        allow_coincident_nodes: bool,
+        inactive_ties: &[usize],
+    ) -> Result<FemResult, String> {
+        validate_geometry(model, allow_coincident_nodes)?;
         if !self.is_aligned(model) {
             return Err(
                 "Геометрия изменилась: обновите модель МКЭ, проверив сохранённые нагрузки".into(),
@@ -707,11 +730,12 @@ impl FemProject {
         }
         for (index, node) in self.nodes.iter().enumerate() {
             if model.is_internal_hinge_node(index)
+                && !model.has_rotational_connection(index)
                 && (node.mz.abs() > 1e-12
                     || matches!(node.support, SupportKind::Fixed | SupportKind::Guided))
             {
                 return Err(format!(
-                    "точка {}: внутренний шарнир не допускает узловой момент или закрепление поворота",
+                    "точка {}: все стержни освобождены от момента; узловой момент или закрепление поворота недопустимы",
                     node.id
                 ));
             }
@@ -729,29 +753,85 @@ impl FemProject {
         if model.rods.iter().filter(|rod| rod.is_tie).count() > 1 {
             return Err("Пока поддерживается одна затяжка".into());
         }
+        let effective_ei = model
+            .rods
+            .iter()
+            .zip(&self.members)
+            .map(|(rod, member)| {
+                if rod.is_tie {
+                    Ok(None)
+                } else {
+                    model.effective_member_ei(rod, member.ei).map(Some)
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let effective_ea = model
+            .rods
+            .iter()
+            .zip(&self.members)
+            .map(|(rod, member)| {
+                if rod.is_tie {
+                    Ok(None)
+                } else {
+                    model.effective_member_ea(rod, member.ea).map(Some)
+                }
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let numeric = model
             .rods
             .iter()
             .zip(&self.members)
-            .filter(|(rod, _)| !rod.is_tie)
-            .all(|(_, member)| member.ea > 0.0 && member.ei > 0.0);
+            .zip(&effective_ei)
+            .zip(&effective_ea)
+            .filter(|(((rod, _), _), _)| !rod.is_tie)
+            .all(|(((_, _), ei), ea)| {
+                ei.is_some_and(|(_, numeric)| numeric) && ea.is_some_and(|(_, numeric)| numeric)
+            });
+        let relative = !numeric
+            && model.rods.iter().filter(|rod| !rod.is_tie).all(|rod| {
+                rod.stiffness_preset_id.is_some_and(|id| {
+                    model
+                        .stiffness_presets
+                        .iter()
+                        .any(|preset| preset.id == id && !preset.e.numeric)
+                })
+            });
         let stiffness_mode = if numeric {
             StiffnessMode::Numeric
+        } else if relative {
+            StiffnessMode::Relative
         } else {
             StiffnessMode::Determinate
         };
         // В статически определимой системе усилия не зависят от жёсткостей.
         // Единичные значения нужны только для решения внутренней СЛАУ МКЭ.
         let mut normalized = self.clone();
-        if !numeric {
-            for (rod, member) in model.rods.iter().zip(&mut normalized.members) {
-                if !rod.is_tie {
+        for (((rod, member), ei), ea) in model
+            .rods
+            .iter()
+            .zip(&mut normalized.members)
+            .zip(effective_ei)
+            .zip(effective_ea)
+        {
+            if !rod.is_tie {
+                member.ei = ei.expect("для рамного стержня EI рассчитано").0;
+                member.ea = ea.expect("для рамного стержня EA рассчитано").0;
+                if stiffness_mode == StiffnessMode::Determinate {
                     member.ea = 1.0;
-                    member.ei = 1.0;
                 }
             }
         }
-        let mut active_ties = model.rods.iter().map(|rod| rod.is_tie).collect::<Vec<_>>();
+        for &index in inactive_ties {
+            if !model.rods.get(index).is_some_and(|rod| rod.is_tie) {
+                return Err(format!("стержень {index} не является затяжкой"));
+            }
+        }
+        let mut active_ties = model
+            .rods
+            .iter()
+            .enumerate()
+            .map(|(index, rod)| rod.is_tie && !inactive_ties.contains(&index))
+            .collect::<Vec<_>>();
         let mut prepared = Prepared::new(model, &normalized, &active_ties)?;
         let releases = model
             .rods
@@ -760,18 +840,16 @@ impl FemProject {
             .map(|rod| rod.release_start_moment as isize + rod.release_end_moment as isize)
             .sum::<isize>();
         let frame_rods = model.rods.iter().filter(|rod| !rod.is_tie).count();
-        let redundancy = prepared.constraints.len() as isize + 3 * frame_rods as isize
-            - 3 * model.nodes.len() as isize
+        // Полностью шарнирный узел не имеет физического общего поворота:
+        // его пустая угловая СС исключается из числа СС при подсчёте связей.
+        let effective_dof = 3 * model.nodes.len() - prepared.free_rotations.len();
+        let mut redundancy = prepared.physical_constraints as isize + 3 * frame_rods as isize
+            - effective_dof as isize
             - releases;
-        if !numeric && redundancy < 0 {
+        if stiffness_mode == StiffnessMode::Determinate && redundancy < 0 {
             return Err(
                 "рама имеет недостаточно связей для статически определимого расчёта".into(),
             );
-        }
-        if !numeric && redundancy > 0 {
-            return Err(format!(
-                "рама статически неопределима (лишних связей/контуров: {redundancy}); для её эпюр задайте численные EA и EI рамных стержней"
-            ));
         }
         let mut actual = prepared.solve_case(self, None)?;
         // Затяжка воспринимает растяжение. При сжатии она выключается, и
@@ -781,15 +859,26 @@ impl FemProject {
                 active_ties[index] = false;
                 prepared = Prepared::new(model, &normalized, &active_ties)?;
                 actual = prepared.solve_case(self, None)?;
+                redundancy = prepared.physical_constraints as isize + 3 * frame_rods as isize
+                    - (3 * model.nodes.len() - prepared.free_rotations.len()) as isize
+                    - releases;
             }
+        }
+        if stiffness_mode == StiffnessMode::Determinate && redundancy > 0 {
+            return Err(format!(
+                "рама статически неопределима (лишних связей/контуров: {redundancy}); задайте численные EA/EI либо наборы E/A/I с общим аналитическим E₀ на всех рамных стержнях"
+            ));
         }
         let target = model
             .nodes
             .iter()
             .position(|n| n.id == self.target_node_id)
             .ok_or("Выберите точку для единичных эпюр")?;
-        if model.is_internal_hinge_node(target) && self.units.rotation {
-            return Err("внутренний шарнир имеет два независимых поворота: снимите галочку единичного момента φ или выберите другую точку".into());
+        if model.is_internal_hinge_node(target)
+            && !model.has_rotational_connection(target)
+            && self.units.rotation
+        {
+            return Err("внутренний шарнир не имеет общего поворота: снимите галочку единичного момента φ или выберите другую точку".into());
         }
         let mut units = Vec::new();
         for (enabled, component) in [
@@ -818,13 +907,13 @@ impl FemProject {
             actual,
             units,
             total_dof: model.nodes.len() * 3,
-            constraints: prepared.constraints.len(),
+            constraints: prepared.physical_constraints,
             stiffness_mode,
         })
     }
 }
 
-fn validate_geometry(model: &StructuralModel) -> Result<(), String> {
+fn validate_geometry(model: &StructuralModel, allow_coincident_nodes: bool) -> Result<(), String> {
     if model.nodes.len() < 2 || model.rods.is_empty() {
         return Err("Для МКЭ нужны как минимум два узла и один стержень".into());
     }
@@ -866,8 +955,21 @@ fn validate_geometry(model: &StructuralModel) -> Result<(), String> {
             }
         }
     }
-    model.validate_unique_geometry()?;
-    model.validate_hinges()
+    if allow_coincident_nodes {
+        model.validate_for_loading()?;
+        for (index, node) in model.nodes.iter().enumerate() {
+            if model.nodes[..index]
+                .iter()
+                .any(|earlier| earlier.id.trim().eq_ignore_ascii_case(node.id.trim()))
+            {
+                return Err(format!("название точки '{}' повторяется", node.id));
+            }
+        }
+        Ok(())
+    } else {
+        model.validate_unique_geometry()?;
+        model.validate_hinges()
+    }
 }
 
 struct Element {
@@ -886,6 +988,8 @@ struct Prepared {
     k: Vec<f64>,
     elements: Vec<Element>,
     constraints: Vec<Vec<f64>>,
+    physical_constraints: usize,
+    free_rotations: Vec<usize>,
     tie_constraints: Vec<(usize, usize)>,
 }
 
@@ -1116,11 +1220,27 @@ impl Prepared {
             tie_constraints.push((index, constraints.len()));
             constraints.push(row);
         }
+        let physical_constraints = constraints.len();
+        // Если все примыкающие концы освобождены, узловой угол не входит в
+        // энергию деформации. Фиксируем только эту пустую степень свободы,
+        // не считая её опорой и не приписывая ей физическую реакцию.
+        let free_rotations = (0..model.nodes.len())
+            .filter(|&node| {
+                model.is_internal_hinge_node(node) && !model.has_rotational_connection(node)
+            })
+            .collect::<Vec<_>>();
+        for &node in &free_rotations {
+            let mut row = vec![0.0; n];
+            row[node * 3 + 2] = 1.0;
+            constraints.push(row);
+        }
         Ok(Self {
             n,
             k,
             elements,
             constraints,
+            physical_constraints,
+            free_rotations,
             tie_constraints,
         })
     }
@@ -1267,7 +1387,7 @@ impl Prepared {
                 tie_nodal[i] += coefficient * force;
             }
         }
-        let reactions = (0..self.n)
+        let mut reactions = (0..self.n)
             .map(|i| {
                 (0..self.n)
                     .map(|j| self.k[i * self.n + j] * d[j])
@@ -1276,6 +1396,9 @@ impl Prepared {
                     - f[i]
             })
             .collect::<Vec<_>>();
+        for &node in &self.free_rotations {
+            reactions[node * 3 + 2] = 0.0;
+        }
         let displacements = d.as_chunks::<3>().0.to_vec();
         let reactions = reactions.as_chunks::<3>().0.to_vec();
         let members = self
@@ -1324,7 +1447,51 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Node, Point, Rod};
+    use crate::{Node, Point, PropertyValue, Rod, StiffnessPreset};
+
+    #[test]
+    fn eai_catalog_matches_legacy_stiffness_and_shared_symbolic_base() {
+        let (mut model, mut input) = beam(4.0);
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[1].support = SupportKind::Fixed;
+        input.members[0].qy = -5.0;
+        let e = 12_000.0;
+        let area = 1_600.0;
+        let inertia = 213_333.33;
+        input.members[0].ea = e * area;
+        input.members[0].ei = e * inertia;
+        let legacy = input.solve(&model).unwrap();
+        model.stiffness_presets.push(StiffnessPreset {
+            id: 1,
+            name: "EAI".into(),
+            e: PropertyValue::from_number(e),
+            area,
+            inertia,
+        });
+        model.rods[0].stiffness_preset_id = Some(1);
+        input.members[0].ea = 0.0;
+        input.members[0].ei = 0.0;
+        let numeric = input.solve(&model).unwrap();
+        assert_eq!(numeric.stiffness_mode, StiffnessMode::Numeric);
+        for (old, new) in legacy.actual.members[0]
+            .end_forces
+            .iter()
+            .zip(numeric.actual.members[0].end_forces)
+        {
+            near(*old, new);
+        }
+        model.stiffness_presets[0].e = PropertyValue::default();
+        let symbolic = input.solve(&model).unwrap();
+        assert_eq!(symbolic.stiffness_mode, StiffnessMode::Relative);
+        for (old, new) in numeric.actual.members[0]
+            .end_forces
+            .iter()
+            .zip(symbolic.actual.members[0].end_forces)
+        {
+            near(*old, new);
+        }
+        assert!(input.members[0].ea == 0.0 && input.members[0].ei == 0.0);
+    }
 
     fn beam(length: f64) -> (StructuralModel, FemProject) {
         let model = StructuralModel {
@@ -1401,6 +1568,16 @@ mod tests {
         input.nodes[4].fx = -10.0;
         let slack = input.solve(&model).unwrap();
         near(slack.actual.members[5].at(2.0).n, 0.0);
+        for member in &mut input.members[..5] {
+            member.ea = 0.0;
+            member.ei = 0.0;
+        }
+        let analytical_slack = input.solve(&model).unwrap();
+        near(analytical_slack.actual.members[5].at(2.0).n, 0.0);
+        near(
+            analytical_slack.actual.reactions[0][0],
+            slack.actual.reactions[0][0],
+        );
     }
 
     #[test]
@@ -1545,6 +1722,77 @@ mod tests {
             .find(|u| u.component == UnitComponent::Y)
             .unwrap();
         near(uy.result.members[0].at(0.0).m, 2.0);
+    }
+
+    #[test]
+    fn selected_unit_systems_transfer_independently() {
+        let (model, mut input) = beam(2.0);
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[1].fy = -5.0;
+        for selected in [
+            UnitSelection {
+                x: true,
+                y: false,
+                rotation: false,
+            },
+            UnitSelection {
+                x: false,
+                y: true,
+                rotation: false,
+            },
+            UnitSelection {
+                x: false,
+                y: false,
+                rotation: true,
+            },
+            UnitSelection {
+                x: false,
+                y: false,
+                rotation: false,
+            },
+        ] {
+            input.units = selected;
+            let result = input.solve(&model).unwrap();
+            let updated = result.apply_to_model(&model, &input).unwrap();
+            assert_eq!(
+                result.units.len(),
+                usize::from(selected.x) + usize::from(selected.y) + usize::from(selected.rotation)
+            );
+            near(updated.rods[0].load_diagram.left_value(), -10.0);
+            assert_eq!(
+                updated.rods[0].unit_normal_x_diagram == Diagram::default(),
+                !selected.x
+            );
+            assert_eq!(
+                updated.rods[0].unit_y_diagram == Diagram::default(),
+                !selected.y
+            );
+            assert_eq!(
+                updated.rods[0].unit_rotation_diagram == Diagram::default(),
+                !selected.rotation
+            );
+            assert_eq!(
+                updated
+                    .supports
+                    .iter()
+                    .all(|support| support.unit_x_reaction == 0.0),
+                !selected.x
+            );
+            assert_eq!(
+                updated
+                    .supports
+                    .iter()
+                    .all(|support| support.unit_y_reaction == 0.0),
+                !selected.y
+            );
+            assert_eq!(
+                updated
+                    .supports
+                    .iter()
+                    .all(|support| support.unit_rotation_reaction == 0.0),
+                !selected.rotation
+            );
+        }
     }
 
     #[test]
@@ -1912,7 +2160,7 @@ mod tests {
     }
 
     #[test]
-    fn hinge_rejects_ambiguous_or_unstable_configuration() {
+    fn hinge_rejects_mechanism_and_unconnected_joint_moment() {
         let (mut model, mut input) = beam(2.0);
         model.nodes.push(Node {
             id: "C".into(),
@@ -1928,12 +2176,152 @@ mod tests {
         assert!(input.solve(&model).is_err());
         input.nodes[0].support = SupportKind::Fixed;
         input.nodes[1].mz = 1.0;
+        let mixed = input.solve(&model).unwrap();
+        near(mixed.actual.members[0].at(2.0).m, 0.0);
+        near(mixed.actual.members[1].end_forces[2], 1.0);
+        model.rods[1].release_start_moment = true;
+        assert!(model.validate_hinges().is_ok());
         assert!(input.solve(&model).unwrap_err().contains("узловой момент"));
         input.nodes[1].mz = 0.0;
-        model.rods[1].release_start_moment = true;
+        input.units.rotation = false;
+        for member in &mut input.members {
+            member.ea = 0.0;
+            member.ei = 0.0;
+        }
+        let both_released = input.solve(&model).unwrap();
+        assert_eq!(both_released.stiffness_mode, StiffnessMode::Determinate);
+        assert_eq!(both_released.constraints, 4);
+    }
+
+    #[test]
+    fn three_rod_pin_joint_has_zero_end_moments_and_no_fictitious_reaction() {
+        let nodes = [
+            ("A", 0.0, 0.0),
+            ("H", 2.0, 0.0),
+            ("C", 4.0, 0.0),
+            ("D", 2.0, 2.0),
+        ]
+        .into_iter()
+        .map(|(id, x, y)| Node {
+            id: id.into(),
+            position: Point { x, y },
+        })
+        .collect();
+        let mut rods = vec![
+            Rod::blank("AH".into(), 0, 1),
+            Rod::blank("HC".into(), 1, 2),
+            Rod::blank("HD".into(), 1, 3),
+        ];
+        rods[0].release_end_moment = true;
+        rods[1].release_start_moment = true;
+        rods[2].release_start_moment = true;
+        let mut model = StructuralModel {
+            nodes,
+            rods,
+            target_node: 1,
+            ..Default::default()
+        };
+        assert!(model.validate().is_ok());
+        assert!(!model.has_rotational_connection(1));
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.target_node_id = "H".into();
+        input.units.rotation = false;
+        for &node in &[0, 2, 3] {
+            input.nodes[node].support = SupportKind::Fixed;
+        }
+        input.nodes[1].fy = -12.0;
+        for member in &mut input.members {
+            member.ea = 1000.0;
+            member.ei = 10.0;
+        }
+        let result = input.solve(&model).unwrap();
+        assert_eq!(result.constraints, 9);
+        for (index, end) in [(0, 5), (1, 2), (2, 2)] {
+            near(result.actual.members[index].end_forces[end], 0.0);
+        }
+        near(result.actual.reactions[1][2], 0.0);
+        near(result.actual.displacements[1][2], 0.0);
+        near(
+            result.actual.reactions.iter().map(|r| r[1]).sum::<f64>(),
+            12.0,
+        );
+        input.nodes[1].mz = 1.0;
+        assert!(input.solve(&model).unwrap_err().contains("узловой момент"));
+        input.nodes[1].mz = 0.0;
+        input.units.rotation = true;
+        assert!(input.solve(&model).unwrap_err().contains("общего поворота"));
+        input.units.rotation = false;
+        input.nodes[1].support = SupportKind::Fixed;
         assert!(input
             .solve(&model)
             .unwrap_err()
-            .contains("ровно два стержня"));
+            .contains("закрепление поворота"));
+        input.nodes[1].support = SupportKind::Free;
+        model.supports.push(SupportMotion {
+            node: 1,
+            direction: SupportDirection::Rotation,
+            normal_deg: 90.0,
+            displacement: 0.0,
+            unit_x_reaction: 0.0,
+            unit_y_reaction: 0.0,
+            unit_rotation_reaction: 0.0,
+        });
+        assert!(model
+            .validate_hinges()
+            .unwrap_err()
+            .contains("опору по повороту"));
+    }
+
+    #[test]
+    fn mixed_three_rod_joint_transmits_moment_only_through_rigid_ends() {
+        let nodes = [
+            ("A", 0.0, 0.0),
+            ("H", 2.0, 0.0),
+            ("C", 4.0, 0.0),
+            ("D", 2.0, 2.0),
+        ]
+        .into_iter()
+        .map(|(id, x, y)| Node {
+            id: id.into(),
+            position: Point { x, y },
+        })
+        .collect();
+        let mut rods = vec![
+            Rod::blank("AH".into(), 0, 1),
+            Rod::blank("HC".into(), 1, 2),
+            Rod::blank("HD".into(), 1, 3),
+        ];
+        rods[2].release_start_moment = true;
+        let model = StructuralModel {
+            nodes,
+            rods,
+            target_node: 1,
+            ..Default::default()
+        };
+        assert!(model.has_rotational_connection(1));
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.target_node_id = "H".into();
+        for &node in &[0, 2, 3] {
+            input.nodes[node].support = SupportKind::Fixed;
+        }
+        input.nodes[1].mz = 10.0;
+        input.units.rotation = true;
+        for member in &mut input.members {
+            member.ea = 1000.0;
+            member.ei = 10.0;
+        }
+        let result = input.solve(&model).unwrap();
+        near(result.actual.members[2].end_forces[2], 0.0);
+        near(
+            result.actual.members[0].end_forces[5] + result.actual.members[1].end_forces[2],
+            10.0,
+        );
+        near(result.actual.reactions[1][2], 0.0);
+        assert!(result
+            .units
+            .iter()
+            .any(|u| u.component == UnitComponent::Rotation));
     }
 }

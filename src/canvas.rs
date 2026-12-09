@@ -715,6 +715,7 @@ mod tests {
             target_node: 0,
             local_axis_mode: mohr_frame::LocalAxisMode::EndpointOrder,
             rigidity_presets: Vec::new(),
+            stiffness_presets: Vec::new(),
             thermal_presets: Vec::new(),
             supports: Vec::new(),
         }

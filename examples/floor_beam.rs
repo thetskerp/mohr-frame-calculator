@@ -65,6 +65,7 @@ fn main() {
         view_state: CanvasViewState::default(),
         calculation_rounding: false,
         calculation_decimals: 2,
+        force_method_request: None,
     };
     let saved = save_project_to_path(&path, &data).expect("сохранение проекта");
     println!("{}", saved.display());

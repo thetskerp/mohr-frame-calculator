@@ -75,7 +75,7 @@ PropertyEditor::PropertyEditor(mohr::Document &document, QWidget *parent)
   resize(1130, 710);
   setMinimumSize(850, 540);
   auto *root = new QVBoxLayout(this);
-  auto *hint = new QLabel(tr("Без галочки задаётся коэффициент перед EI или α. С галочкой — численное значение: мантисса × 10ⁿ."));
+  auto *hint = new QLabel(tr("Без галочки задаётся коэффициент перед EI или α. С галочкой — численное значение: мантисса × 10ⁿ. Численный набор задаёт полное EI, аналитический коэффициент умножает базовое EI стержня для МКЭ и метода сил."));
   hint->setWordWrap(true);
   root->addWidget(hint);
 
