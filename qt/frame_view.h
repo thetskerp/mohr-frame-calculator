@@ -38,8 +38,7 @@ public:
   void setModel(const QVector<QPointF> &nodes, const QStringList &nodeNames,
                 const QVector<QPair<int, int>> &rods, const QStringList &rodNames);
   void setHingeNodes(const QVector<bool> &hinges);
-  void setTieRods(const QVector<bool> &ties);
-  void setInactiveTieRods(const QVector<bool> &ties);
+  void setCutRods(const QVector<bool> &cuts, bool showUnitForces = false);
   void setDiagram(const QVector<mohr::CurvePointDto> &points, const QString &title,
                   const QColor &color, int decimals);
   void setDiagramValueProvider(std::function<double(int, double)> provider);
@@ -91,8 +90,8 @@ private:
   QVector<QPointF> nodes_;
   QStringList nodeNames_;
   QVector<bool> hingeNodes_;
-  QVector<bool> tieRods_;
-  QVector<bool> inactiveTieRods_;
+  QVector<bool> cutRods_;
+  bool showCutUnitForces_ = false;
   QVector<QPair<int, int>> rods_;
   QVector<bool> localAxisFromEnd_;
   QStringList rodNames_;

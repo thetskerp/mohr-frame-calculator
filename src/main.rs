@@ -318,6 +318,11 @@ impl MohrApp {
                     format!(
                         "Проект открыт для исправления: {warning}. Расчёт и сохранение доступны после устранения конфликта."
                     )
+                } else if !loaded.converted_members.is_empty() {
+                    format!(
+                        "Стержни {} преобразованы в обычные стержни с двумя концевыми шарнирами. Для МКЭ проверьте EA, EI и основную систему метода сил.",
+                        loaded.converted_members.join(", ")
+                    )
                 } else if loaded.migrated_from_legacy {
                     format!(
                         "Открыт проект предыдущей версии: {}. При сохранении будет создан формат v{}.",
@@ -1858,7 +1863,7 @@ fn default_model() -> StructuralModel {
             id: "AB".into(),
             start_node: 0,
             end_node: 1,
-            is_tie: false,
+            legacy_tie_on_load: false,
             local_axis_inverted: false,
             release_start_moment: false,
             release_end_moment: false,
@@ -1901,7 +1906,7 @@ fn migrate_legacy_frame(frame: Frame) -> StructuralModel {
             id: segment.id,
             start_node,
             end_node,
-            is_tie: false,
+            legacy_tie_on_load: false,
             local_axis_inverted: false,
             release_start_moment: false,
             release_end_moment: false,

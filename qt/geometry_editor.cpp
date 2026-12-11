@@ -23,7 +23,7 @@
 
 namespace {
 enum PointColumn { PointName, PointX, PointY, PointSupport, PointNormal, PointFx, PointFy, PointMz };
-enum RodColumn { RodName, RodStart, RodEnd, RodType, RodHeight, RodHingeStart,
+enum RodColumn { RodName, RodStart, RodEnd, RodHeight, RodHingeStart,
                  RodHingeEnd, RodQx, RodQy, RodEa, RodEi, RodTemperature,
                  RodTUpper, RodTLower };
 QString text(const rust::String &value) {
@@ -72,13 +72,6 @@ QComboBox *supportCell(QTableWidget *table, int row, int support) {
   table->setCellWidget(row, PointSupport, box);
   return box;
 }
-QComboBox *typeCell(QTableWidget *table, int row, bool tie) {
-  auto *box = new QComboBox;
-  box->addItems({QObject::tr("Рамный стержень"), QObject::tr("Затяжка (идеальная)")});
-  box->setCurrentIndex(tie ? 1 : 0);
-  table->setCellWidget(row, RodType, box);
-  return box;
-}
 }
 
 GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
@@ -86,7 +79,7 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
   setWindowTitle(tr("Табличное задание рамы и загружений"));
   resize(1500, 800);
   auto *outer = new QVBoxLayout(this);
-  outer->addWidget(new QLabel(tr("Задайте точки, стержни, опоры и нагрузки в таблицах. Затяжка передаёт только растяжение; её концы шарнирные, стойки остаются непрерывными.")));
+  outer->addWidget(new QLabel(tr("Задайте точки, стержни, опоры и нагрузки в таблицах.")));
   auto *splitter = new QSplitter(Qt::Horizontal);
   outer->addWidget(splitter, 1);
   auto *scroll = new QScrollArea;
@@ -126,13 +119,12 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
   rodRow->addStretch();
   rodLayout->addLayout(rodRow);
   rods_ = new QTableWidget;
-  rods_->setColumnCount(14);
+  rods_->setColumnCount(13);
   rods_->setHorizontalHeaderLabels({tr("Стержень"), tr("Начало"), tr("Конец"),
-    tr("Тип"), "h", tr("Шарнир в начале"), tr("Шарнир в конце"),
+    "h", tr("Шарнир в начале"), tr("Шарнир в конце"),
     "qX", "qY", "EA", "EI", tr("Температура"), "t₁", "t₂"});
   rods_->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
   rods_->horizontalHeader()->setDefaultSectionSize(95);
-  rods_->setColumnWidth(RodType, 160);
   rods_->setMinimumHeight(250);
   rodLayout->addWidget(rods_);
   layout->addWidget(rodGroup);
@@ -196,8 +188,6 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
   for (int row = 0; row < originalRodCount_; ++row) {
     const auto &rod = rods[row];
     put(rods_, row, 0, text(rod.id));
-    auto *type = typeCell(rods_, row, rod.is_tie);
-    connect(type, &QComboBox::currentIndexChanged, this, [this, row] { updateRodType(row); });
     put(rods_, row, RodHeight, QString::number(rod.h, 'g', 15));
     checkCell(rods_, row, RodHingeStart, rod.hinge_start);
     checkCell(rods_, row, RodHingeEnd, rod.hinge_end);
@@ -235,7 +225,6 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
     for (int column : {RodHingeStart, RodHingeEnd, RodTemperature})
       connect(qobject_cast<QCheckBox*>(rods_->cellWidget(row,column)), &QCheckBox::toggled,
               this, [this] { refreshPreview(); });
-  for (int row = 0; row < originalRodCount_; ++row) updateRodType(row);
   connect(pointCount_, &QSpinBox::valueChanged, this, [this](int count) { resizePoints(count); });
   connect(rodCount_, &QSpinBox::valueChanged, this, [this](int count) { resizeRods(count); });
   connect(loadCount_, &QSpinBox::valueChanged, this, [this](int count) { resizeLoads(count); });
@@ -260,26 +249,6 @@ QString GeometryEditor::pointName(int row) const {
 }
 QComboBox *GeometryEditor::endpoint(int row, int column) const {
   return qobject_cast<QComboBox*>(rods_->cellWidget(row, column));
-}
-QComboBox *GeometryEditor::rodType(int row) const {
-  return qobject_cast<QComboBox*>(rods_->cellWidget(row, RodType));
-}
-void GeometryEditor::updateRodType(int row) {
-  const bool tie = rodType(row) && rodType(row)->currentIndex() == 1;
-  const QSignalBlocker block(rods_);
-  if (tie) {
-    for (int column : {RodHingeStart, RodHingeEnd, RodTemperature})
-      qobject_cast<QCheckBox*>(rods_->cellWidget(row, column))->setChecked(false);
-    for (int column : {RodQx, RodQy, RodEa})
-      put(rods_, row, column, "0");
-  }
-  for (int column : {RodHingeStart, RodHingeEnd, RodTemperature})
-    rods_->cellWidget(row, column)->setEnabled(!tie);
-  for (int column : {RodHeight, RodQx, RodQy, RodEa, RodEi, RodTUpper, RodTLower})
-    rods_->item(row, column)->setFlags(tie
-      ? rods_->item(row, column)->flags() & ~Qt::ItemIsEditable
-      : rods_->item(row, column)->flags() | Qt::ItemIsEditable);
-  refreshPreview();
 }
 QString GeometryEditor::generatedRodName(int row) const {
   const auto *start = endpoint(row, 1);
@@ -417,8 +386,6 @@ void GeometryEditor::resizeRods(int count) {
   generatedNames_.resize(count);
   for (int row = old; row < count; ++row) {
     generatedNames_[row] = true;
-    auto *type = typeCell(rods_, row, false);
-    connect(type, &QComboBox::currentIndexChanged, this, [this, row] { updateRodType(row); });
     put(rods_,row,RodHeight,"0.5");
     checkCell(rods_,row,RodHingeStart,false);
     checkCell(rods_,row,RodHingeEnd,false);
@@ -486,7 +453,6 @@ void GeometryEditor::refreshPreview() {
   QVector<mohr::NodeDto> previewNodes;
   QVector<mohr::RodDto> previewRods;
   QVector<mohr::PointLoadDto> previewPointLoads;
-  QVector<bool> previewTies;
   QVector<bool> hingeNodes(points_->rowCount(), false);
   for (int row = 0; row < points_->rowCount(); ++row) {
     double x = 0, y = 0;
@@ -510,11 +476,9 @@ void GeometryEditor::refreshPreview() {
     mohr::RodDto item{};
     item.hinge_start = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodHingeStart))->isChecked();
     item.hinge_end = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodHingeEnd))->isChecked();
-    item.is_tie = rodType(row)->currentIndex() == 1;
     item.has_temperature = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodTemperature))->isChecked();
     parseNumber(cell(rods_,row,RodTUpper),item.t_upper);
     parseNumber(cell(rods_,row,RodTLower),item.t_lower);
-    previewTies.append(item.is_tie);
     parseNumber(cell(rods_,row,RodQx),item.qx);
     parseNumber(cell(rods_,row,RodQy),item.qy);
     if (item.hinge_start && edges.last().first >= 0 && edges.last().first < hingeNodes.size())
@@ -537,7 +501,6 @@ void GeometryEditor::refreshPreview() {
   preview_->beginUpdate();
   preview_->setModel(positions,names,edges,rodNames);
   preview_->setHingeNodes(hingeNodes);
-  preview_->setTieRods(previewTies);
   preview_->setLoads(previewNodes,previewRods);
   preview_->setPointLoads(previewPointLoads);
   preview_->endUpdate();
@@ -585,7 +548,6 @@ void GeometryEditor::accept() {
     item.h = h;
     item.hinge_start = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodHingeStart))->isChecked();
     item.hinge_end = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodHingeEnd))->isChecked();
-    item.is_tie = rodType(row)->currentIndex() == 1;
     item.has_temperature = qobject_cast<QCheckBox*>(rods_->cellWidget(row,RodTemperature))->isChecked();
     if (!parseNumber(cell(rods_,row,RodQx),item.qx) ||
         !parseNumber(cell(rods_,row,RodQy),item.qy) ||

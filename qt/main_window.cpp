@@ -489,9 +489,10 @@ void MainWindow::setupUi() {
 
     auto *primaryPage = new QWidget;
     auto *primaryLayout = new QVBoxLayout(primaryPage);
-    auto *primaryNote = new QLabel(tr("Замените лишние опорные связи и, при необходимости, разрежьте внутренний шарнир. "
+    auto *primaryNote = new QLabel(tr("Замените лишние опорные связи и, при необходимости, разрежьте внутренний шарнир или стержень. "
                                    "Отделяемую ветвь задавайте названиями стержней через запятую. "
                                    "Совпадающие узлы разреза на схеме слегка разнесены только для наглядности. "
+                                   "Разрез двухшарнирного стержня предполагает нулевое продольное удлинение; результат может отличаться от МКЭ с конечной EA. "
                                    "Сейчас канонические уравнения учитывают механические нагрузки; "
                                    "при температуре или заданном смещении опоры расчёт сообщит об ограничении."));
     primaryNote->setWordWrap(true);
@@ -510,13 +511,13 @@ void MainWindow::setupUi() {
     forceHingeTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     forceHingeTable_->setMaximumHeight(150);
     primaryLayout->addWidget(forceHingeTable_);
-    forceTieTable_ = new QTableWidget;
-    forceTieTable_->setColumnCount(3);
-    forceTieTable_->setHorizontalHeaderLabels({tr("Затяжка"), tr("Концевые узлы"),
-      tr("Заменить парой равных противоположных сил")});
-    forceTieTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    forceTieTable_->setMaximumHeight(110);
-    primaryLayout->addWidget(forceTieTable_);
+    forceMemberCutTable_ = new QTableWidget;
+    forceMemberCutTable_->setColumnCount(3);
+    forceMemberCutTable_->setHorizontalHeaderLabels({tr("Стержень"), tr("Концевые узлы"),
+      tr("Разрезать стержень")});
+    forceMemberCutTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    forceMemberCutTable_->setMaximumHeight(140);
+    primaryLayout->addWidget(forceMemberCutTable_);
     auto *cutControls = new QHBoxLayout;
     auto *addHingeCut = new QPushButton(tr("Добавить разрез выбранного шарнира"));
     auto *removeHingeCut = new QPushButton(tr("Убрать выбранный разрез"));
@@ -688,8 +689,7 @@ void MainWindow::refresh() {
   }
   auto *rodsRoot = new QTreeWidgetItem(tree_, {tr("Стержни")});
   for (const auto &rod : rods) {
-    auto *item = new QTreeWidgetItem(rodsRoot,
-      {qs(rod.id) + (rod.is_tie ? tr(" · затяжка") : QString())});
+    auto *item = new QTreeWidgetItem(rodsRoot, {qs(rod.id)});
     item->setData(0, Qt::UserRole, true);
     item->setData(0, Qt::UserRole+1, static_cast<int>(rod.index));
   }
@@ -706,7 +706,7 @@ void MainWindow::refreshForceMethodChoices() {
   QHash<QString, int> previousSupports;
   QHash<QString, double> previousNormals;
   QHash<QString, QStringList> previousCuts;
-  QSet<QString> previousTies;
+  QSet<QString> previousMemberCuts;
   const bool restoring = forceChoiceRevision_ == std::numeric_limits<quint64>::max();
   for (int row = 0; row < forceSupportTable_->rowCount(); ++row) {
     const QString id = cell(forceSupportTable_, row, 0);
@@ -719,9 +719,9 @@ void MainWindow::refreshForceMethodChoices() {
     auto *cut = qobject_cast<QLineEdit *>(forceHingeTable_->cellWidget(row, 2));
     if (cut) previousCuts[cell(forceHingeTable_, row, 0)].append(cut->text());
   }
-  for (int row = 0; row < forceTieTable_->rowCount(); ++row) {
-    auto *box = qobject_cast<QCheckBox *>(forceTieTable_->cellWidget(row, 2));
-    if (box && box->isChecked()) previousTies.insert(cell(forceTieTable_, row, 0));
+  for (int row = 0; row < forceMemberCutTable_->rowCount(); ++row) {
+    auto *cut = qobject_cast<QCheckBox *>(forceMemberCutTable_->cellWidget(row, 2));
+    if (cut && cut->isChecked()) previousMemberCuts.insert(cell(forceMemberCutTable_, row, 0));
   }
   const QStringList supportNames = {tr("Нет"), tr("Жёсткая заделка"),
     tr("Шарнирно неподвижная"), tr("Шарнирно подвижная"), tr("Скользящая заделка")};
@@ -749,30 +749,37 @@ void MainWindow::refreshForceMethodChoices() {
         if (index < rods.size()) names << qs(rods[index].id);
       previousCuts[qs(nodes[saved.node_index].id)].append(names.join(", "));
     }
-    for (const auto index : mohr::document_force_method_saved_ties(*document_))
-      if (index < rods.size()) previousTies.insert(qs(rods[index].id));
+    for (const auto index : mohr::document_force_method_saved_member_cuts(*document_))
+      if (index < rods.size()) previousMemberCuts.insert(qs(rods[index].id));
   }
   forceSupportTable_->setRowCount(0);
   forceHingeTable_->setRowCount(0);
-  forceTieTable_->setRowCount(0);
+  forceMemberCutTable_->setRowCount(0);
+  QSet<std::uint32_t> rodsWithPointLoads;
+  for (const auto &load : mohr::document_point_loads(*document_))
+    rodsWithPointLoads.insert(load.rod);
   for (const auto &rod : rods) {
-    if (!rod.is_tie) continue;
-    const int row = forceTieTable_->rowCount();
-    forceTieTable_->insertRow(row);
+    const int row = forceMemberCutTable_->rowCount();
+    forceMemberCutTable_->insertRow(row);
     const QString id = qs(rod.id);
-    put(forceTieTable_, row, 0, id);
-    put(forceTieTable_, row, 1,
+    put(forceMemberCutTable_, row, 0, id);
+    put(forceMemberCutTable_, row, 1,
       qs(nodes[rod.start].id) + QString::fromUtf8("–") + qs(nodes[rod.end].id));
     for (int col : {0, 1})
-      forceTieTable_->item(row, col)->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-    auto *replace = new QCheckBox(tr("Разомкнуть затяжку"));
-    replace->setChecked(previousTies.contains(id));
-    forceTieTable_->setCellWidget(row, 2, replace);
-    connect(replace, &QCheckBox::toggled, this, [this] {
+      forceMemberCutTable_->item(row, col)->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    auto *cut = new QCheckBox(tr("Разрезать"));
+    const bool eligible = rod.hinge_start && rod.hinge_end
+      && std::abs(rod.qx) <= 1e-12 && std::abs(rod.qy) <= 1e-12
+      && !rod.has_temperature && !rodsWithPointLoads.contains(rod.index);
+    cut->setEnabled(eligible);
+    cut->setChecked(eligible && previousMemberCuts.contains(id));
+    if (!eligible)
+      cut->setToolTip(tr("Нужны шарниры на обоих концах и отсутствие нагрузок на стержне."));
+    forceMemberCutTable_->setCellWidget(row, 2, cut);
+    connect(cut, &QCheckBox::toggled, this, [this] {
       forceMethodSolved_ = false; refreshForceMethodViews();
     });
   }
-  forceTieTable_->setVisible(forceTieTable_->rowCount() > 0);
   for (const auto &node : nodes) {
     const QString id = qs(node.id);
     if (node.support != 0) {
@@ -804,7 +811,6 @@ void MainWindow::refreshForceMethodChoices() {
     QStringList incident;
     bool hasRelease = false;
     for (const auto &rod : rods) {
-      if (rod.is_tie) continue;
       if (rod.start == node.index || rod.end == node.index) {
         incident << qs(rod.id);
         hasRelease = hasRelease || (rod.start == node.index && rod.hinge_start)
@@ -935,9 +941,7 @@ void MainWindow::refreshScene() {
   for (const auto &n : mohr::document_nodes(*document_)) loadedNodes.append(n);
   for (const auto &r : mohr::document_rods(*document_)) loadedRods.append(r);
   QVector<bool> hingeNodes(pts.size(), false);
-  QVector<bool> tieRods;
   for (const auto &rod : loadedRods) {
-    tieRods.append(rod.is_tie);
     if (rod.hinge_start && static_cast<int>(rod.start) < hingeNodes.size())
       hingeNodes[rod.start] = true;
     if (rod.hinge_end && static_cast<int>(rod.end) < hingeNodes.size())
@@ -972,7 +976,6 @@ void MainWindow::refreshScene() {
   for (auto *view : views_) {
     view->setModel(pts, names, rods, rodNames);
     view->setHingeNodes(hingeNodes);
-    view->setTieRods(tieRods);
     view->setLocalAxisDirections(localAxes);
   }
   QVector<bool> floorAxes;
@@ -1153,8 +1156,6 @@ void MainWindow::refreshInspector() {
       auto *id = new QLineEdit(qs(rod.id));
       auto *from = choice(pointNames(), static_cast<int>(rod.start));
       auto *to = choice(pointNames(), static_cast<int>(rod.end));
-      auto *kind = choice({tr("Рамный стержень"), tr("Затяжка (идеальная)")},
-                          rod.is_tie ? 1 : 0);
       auto *h = number(rod.h);
       auto *eiPreset = choice({tr("По умолчанию")}), *alphaPreset = choice({tr("По умолчанию")});
       eiPreset->setItemData(0, -1); alphaPreset->setItemData(0, -1);
@@ -1187,7 +1188,6 @@ void MainWindow::refreshInspector() {
       auto *tu = number(rod.t_upper), *tl = number(rod.t_lower);
       inspectorForm_->addRow(tr("Стержень"), id);
       inspectorForm_->addRow(tr("Начало"), from); inspectorForm_->addRow(tr("Конец"), to);
-      inspectorForm_->addRow(tr("Тип"), kind);
       inspectorForm_->addRow("h", h);
       if (usesStiffnessSet) {
         auto *source = new QLabel(stiffnessName);
@@ -1202,39 +1202,24 @@ void MainWindow::refreshInspector() {
       inspectorForm_->addRow(temp);
       inspectorForm_->addRow(tr("Верх/лево, °C"), tu);
       inspectorForm_->addRow(tr("Низ/право, °C"), tl);
-      auto updateKind = [kind,h,eiPreset,alphaPreset,hs,he,qx,qy,ea,ei,temp,tu,tl,
-                         usesStiffnessSet] {
-        const bool tie = kind->currentIndex() == 1;
-        for (auto *widget : {static_cast<QWidget*>(h), static_cast<QWidget*>(eiPreset),
-             static_cast<QWidget*>(alphaPreset), static_cast<QWidget*>(hs),
-             static_cast<QWidget*>(he), static_cast<QWidget*>(qx),
-             static_cast<QWidget*>(qy), static_cast<QWidget*>(ea),
-             static_cast<QWidget*>(ei), static_cast<QWidget*>(temp),
-             static_cast<QWidget*>(tu), static_cast<QWidget*>(tl)})
-          widget->setEnabled(!tie);
-        if (usesStiffnessSet) {
-          eiPreset->setEnabled(false);
-          ea->setEnabled(false);
-          ei->setEnabled(false);
-        }
-      };
-      connect(kind, &QComboBox::currentIndexChanged, this, updateKind);
-      updateKind();
+      if (usesStiffnessSet) {
+        eiPreset->setEnabled(false);
+        ea->setEnabled(false);
+        ei->setEnabled(false);
+      }
       auto *apply = new QPushButton(tr("Применить"));
       inspectorForm_->addRow(apply);
       connect(apply, &QPushButton::clicked, this,
-        [this,id,from,to,kind,h,eiPreset,alphaPreset,hs,he,qx,qy,ea,ei,temp,tu,tl] {
+        [this,id,from,to,h,eiPreset,alphaPreset,hs,he,qx,qy,ea,ei,temp,tu,tl] {
           try {
             auto draft = mohr::clone_document(*document_);
-            const bool tie = kind->currentIndex() == 1;
             mohr::document_set_rod(*draft, selectedIndex_, utf8(id->text()),
               from->currentIndex(), to->currentIndex(), h->value(),
-              !tie && hs->isChecked(), !tie && he->isChecked(), tie,
+              hs->isChecked(), he->isChecked(),
               eiPreset->currentData().toInt(), alphaPreset->currentData().toInt());
             mohr::document_set_fem_rod(*draft, selectedIndex_,
-                                        tie ? 0.0 : qx->value(), tie ? 0.0 : qy->value(),
-                                        tie ? 0.0 : ea->value(), tie ? 0.0 : ei->value());
-            mohr::document_set_temperature(*draft, selectedIndex_, !tie && temp->isChecked(),
+                                        qx->value(), qy->value(), ea->value(), ei->value());
+            mohr::document_set_temperature(*draft, selectedIndex_, temp->isChecked(),
                                             tu->value(), tl->value());
             document_ = std::move(draft);
             femSolved_ = false;
@@ -1243,10 +1228,6 @@ void MainWindow::refreshInspector() {
         });
       auto *pointLoad = new QPushButton(tr("Добавить сосредоточенную нагрузку…"));
       inspectorForm_->addRow(pointLoad);
-      pointLoad->setEnabled(!rod.is_tie);
-      connect(kind, &QComboBox::currentIndexChanged, this, [kind,pointLoad] {
-        pointLoad->setEnabled(kind->currentIndex() == 0);
-      });
       connect(pointLoad, &QPushButton::clicked, this, [this] {
         QDialog d(this); d.setWindowTitle(tr("Нагрузка на стержне"));
         QFormLayout form(&d);
@@ -1297,7 +1278,7 @@ void MainWindow::newProject() {
   document_ = mohr::new_document(); selectedIndex_ = -1; femSolved_ = false;
   forceSupportTable_->setRowCount(0);
   forceHingeTable_->setRowCount(0);
-  forceTieTable_->setRowCount(0);
+  forceMemberCutTable_->setRowCount(0);
   forceChoiceRevision_ = std::numeric_limits<quint64>::max();
   forceMethodSolved_ = false;
   for (auto *view : views_) view->resetView();
@@ -1312,15 +1293,18 @@ void MainWindow::openProject() {
 void MainWindow::openPath(const QString &path) {
   try {
     auto loaded = mohr::load_document(utf8(path));
+    const QString migrationWarning = qs(mohr::document_migration_warning(*loaded));
     document_ = std::move(loaded);
     femSolved_ = false; selectedIndex_ = -1;
     forceSupportTable_->setRowCount(0);
     forceHingeTable_->setRowCount(0);
-    forceTieTable_->setRowCount(0);
+    forceMemberCutTable_->setRowCount(0);
     forceChoiceRevision_ = std::numeric_limits<quint64>::max();
     forceMethodSolved_ = false;
     refresh();
     for (auto *view : views_) view->resetView();
+    if (!migrationWarning.isEmpty())
+      QMessageBox::warning(this, tr("Обновление старого проекта"), migrationWarning);
   } catch (const std::exception &e) { showError(e.what()); }
 }
 QString MainWindow::pathForSave() {
@@ -1354,10 +1338,11 @@ bool MainWindow::saveProject(bool choosePath) {
   try {
     rust::Vec<mohr::ForceSupportReleaseDto> supports;
     rust::Vec<mohr::ForceHingeCutDto> hinges;
-    rust::Vec<std::uint32_t> ties;
-    if (!collectForceMethodChoices(supports, hinges, ties)) return false;
+    rust::Vec<std::uint32_t> memberCuts;
+    if (!collectForceMethodChoices(supports, hinges, memberCuts)) return false;
     mohr::document_set_force_method_request(*document_, std::move(supports),
-      std::move(hinges), std::move(ties), forceEducational_->isChecked(), forceSymmetry_->isChecked(),
+      std::move(hinges), std::move(memberCuts),
+      forceEducational_->isChecked(), forceSymmetry_->isChecked(),
       forceAxial_->isChecked());
     const QString existing = qs(mohr::document_path(*document_));
     const QString path = choosePath || existing.isEmpty() ? pathForSave() : existing;
@@ -1375,11 +1360,12 @@ void MainWindow::exportWord() {
   }
   rust::Vec<mohr::ForceSupportReleaseDto> supports;
   rust::Vec<mohr::ForceHingeCutDto> hinges;
-  rust::Vec<std::uint32_t> ties;
-  if (!collectForceMethodChoices(supports, hinges, ties)) return;
+  rust::Vec<std::uint32_t> memberCuts;
+  if (!collectForceMethodChoices(supports, hinges, memberCuts)) return;
   try {
     mohr::document_set_force_method_request(*document_, std::move(supports),
-      std::move(hinges), std::move(ties), forceEducational_->isChecked(), forceSymmetry_->isChecked(),
+      std::move(hinges), std::move(memberCuts),
+      forceEducational_->isChecked(), forceSymmetry_->isChecked(),
       forceAxial_->isChecked());
   } catch (const std::exception &error) { showError(QString::fromUtf8(error.what())); return; }
   if (qs(mohr::document_path(*document_)).isEmpty() && !saveProject(false)) return;
@@ -1400,10 +1386,11 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
   QVector<bool> hinges;
   QVector<QPair<int, int>> edges;
   QStringList rodNames;
-  QVector<bool> ties, localAxes, released;
-  QSet<std::uint32_t> releasedIndices;
-  for (const auto index : mohr::document_force_method_saved_ties(*document_))
-    releasedIndices.insert(index);
+  QVector<bool> localAxes;
+  QVector<bool> cuts;
+  QSet<std::uint32_t> cutIndices;
+  for (const auto index : mohr::document_force_method_saved_member_cuts(*document_))
+    cutIndices.insert(index);
   for (const auto &node : nodes) {
     points.append(QPointF(node.x, node.y));
     nodeNames << qs(node.id);
@@ -1412,9 +1399,8 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
   for (const auto &rod : rods) {
     edges.append({static_cast<int>(rod.start), static_cast<int>(rod.end)});
     rodNames << qs(rod.id);
-    ties.append(rod.is_tie);
     localAxes.append(rod.local_axis_from_end);
-    released.append(rod.is_tie && releasedIndices.contains(rod.index));
+    cuts.append(cutIndices.contains(rod.index));
     if (rod.hinge_start && rod.start < static_cast<std::uint32_t>(hinges.size()))
       hinges[rod.start] = true;
     if (rod.hinge_end && rod.end < static_cast<std::uint32_t>(hinges.size()))
@@ -1433,7 +1419,6 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
   preview.setColors(paper);
   preview.setModel(points, nodeNames, edges, rodNames);
   preview.setHingeNodes(hinges);
-  preview.setTieRods(ties);
   preview.setLocalAxisDirections(localAxes);
   preview.setDiagramOnly(true);
   preview.setUseLocalAxesForDiagram(true);
@@ -1444,7 +1429,7 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
   const auto units = mohr::document_force_method_units(*document_);
   for (std::uint8_t stage = 0; stage <= 2; ++stage) {
     const std::uint32_t count = stage == 1 ? static_cast<std::uint32_t>(units.size()) : 1;
-    preview.setInactiveTieRods(stage == 2 ? QVector<bool>(released.size(), false) : released);
+    preview.setCutRods(stage == 2 ? QVector<bool>(cuts.size(), false) : cuts);
     for (std::uint32_t unit = 0; unit < count; ++unit) {
       for (std::uint8_t field = 0; field < 3; ++field) {
         QVector<mohr::CurvePointDto> curve;
@@ -1470,7 +1455,7 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
 void MainWindow::updateTitle() {
   const QString path = qs(mohr::document_path(*document_));
   setWindowTitle((path.isEmpty() ? tr("Новая схема") : QFileInfo(path).fileName()) +
-                 " — Mohr Frame 1.0.0-pre.1");
+                 " — Mohr Frame 1.0.0");
 }
 void MainWindow::restoreUiSettings() {
   QSettings s;
@@ -1989,7 +1974,7 @@ void MainWindow::solveFloor() {
 bool MainWindow::collectForceMethodChoices(
     rust::Vec<mohr::ForceSupportReleaseDto> &supports,
     rust::Vec<mohr::ForceHingeCutDto> &hinges,
-    rust::Vec<std::uint32_t> &ties) {
+    rust::Vec<std::uint32_t> &memberCuts) {
     const auto nodes = mohr::document_nodes(*document_);
     const auto rods = mohr::document_rods(*document_);
     QHash<QString, unsigned int> nodeIndices;
@@ -2027,15 +2012,15 @@ bool MainWindow::collectForceMethodChoices(
       }
       hinges.push_back(std::move(cut));
     }
-    for (int row = 0; row < forceTieTable_->rowCount(); ++row) {
-      auto *replace = qobject_cast<QCheckBox *>(forceTieTable_->cellWidget(row, 2));
-      if (!replace || !replace->isChecked()) continue;
-      const QString id = cell(forceTieTable_, row, 0);
+    for (int row = 0; row < forceMemberCutTable_->rowCount(); ++row) {
+      auto *cut = qobject_cast<QCheckBox *>(forceMemberCutTable_->cellWidget(row, 2));
+      if (!cut || !cut->isChecked()) continue;
+      const QString id = cell(forceMemberCutTable_, row, 0);
       if (!rodIndices.contains(id)) {
-        showError(tr("Затяжка %1 больше не найдена в схеме").arg(id));
+        showError(tr("Стержень %1 больше не найден в схеме").arg(id));
         return false;
       }
-      ties.push_back(rodIndices.value(id));
+      memberCuts.push_back(rodIndices.value(id));
     }
     return true;
 }
@@ -2043,12 +2028,12 @@ void MainWindow::solveForceMethod() {
   try {
     rust::Vec<mohr::ForceSupportReleaseDto> supports;
     rust::Vec<mohr::ForceHingeCutDto> hinges;
-    rust::Vec<std::uint32_t> ties;
-    if (!collectForceMethodChoices(supports, hinges, ties)) return;
+    rust::Vec<std::uint32_t> memberCuts;
+    if (!collectForceMethodChoices(supports, hinges, memberCuts)) return;
     QElapsedTimer timer;
     timer.start();
     mohr::document_solve_force_method(*document_, std::move(supports), std::move(hinges),
-      std::move(ties),
+      std::move(memberCuts),
       forceEducational_->isChecked(), forceSymmetry_->isChecked(), forceAxial_->isChecked());
     forceMethodSolved_ = true;
     forceDegree_->setText(qs(mohr::document_force_method_degree(*document_)));
@@ -2082,19 +2067,20 @@ void MainWindow::refreshForceMethodViews() {
   for (int index = 9; index < 14; ++index) views_[index]->beginUpdate();
   const auto originalNodes = mohr::document_nodes(*document_);
   const auto originalRods = mohr::document_rods(*document_);
-  QSet<QString> releasedTies;
-  for (int row = 0; row < forceTieTable_->rowCount(); ++row) {
-    auto *box = qobject_cast<QCheckBox *>(forceTieTable_->cellWidget(row, 2));
-    if (box && box->isChecked()) releasedTies.insert(cell(forceTieTable_, row, 0));
+  QSet<QString> selectedMemberCuts;
+  for (int row = 0; row < forceMemberCutTable_->rowCount(); ++row) {
+    auto *cut = qobject_cast<QCheckBox *>(forceMemberCutTable_->cellWidget(row, 2));
+    if (cut && cut->isChecked())
+      selectedMemberCuts.insert(cell(forceMemberCutTable_, row, 0));
   }
-  auto setGeometry = [this, &releasedTies](FrameView *view, const auto &nodes, const auto &rods) {
+  auto setGeometry = [this, &selectedMemberCuts](FrameView *view,
+                                                 const auto &nodes, const auto &rods) {
     QVector<QPointF> points;
     QStringList names;
     QVector<QPair<int, int>> edges;
     QStringList edgeNames;
     QVector<bool> hinges;
-    QVector<bool> ties;
-    QVector<bool> inactiveTies;
+    QVector<bool> cuts;
     QVector<bool> localAxes;
     for (const auto &node : nodes) {
       points.append(QPointF(node.x, node.y));
@@ -2102,12 +2088,10 @@ void MainWindow::refreshForceMethodViews() {
       hinges.append(false);
     }
     for (const auto &rod : rods) {
-      const bool released = releasedTies.contains(qs(rod.id))
-        && view != views_[9] && view != views_[13];
       edges.append({static_cast<int>(rod.start), static_cast<int>(rod.end)});
       edgeNames << qs(rod.id);
-      ties.append(rod.is_tie);
-      inactiveTies.append(released);
+      cuts.append(selectedMemberCuts.contains(qs(rod.id))
+        && view != views_[9] && view != views_[13]);
       localAxes.append(rod.local_axis_from_end);
       if (rod.hinge_start && rod.start < static_cast<unsigned int>(hinges.size()))
         hinges[rod.start] = true;
@@ -2116,8 +2100,7 @@ void MainWindow::refreshForceMethodViews() {
     }
     view->setModel(points, names, edges, edgeNames);
     view->setHingeNodes(hinges);
-    view->setTieRods(ties);
-    view->setInactiveTieRods(inactiveTies);
+    view->setCutRods(cuts, view == views_[10]);
     view->setLocalAxisDirections(localAxes);
   };
   QVector<mohr::NodeDto> schemeNodes;

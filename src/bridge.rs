@@ -51,7 +51,6 @@ pub mod ffi {
         end: u32,
         hinge_start: bool,
         hinge_end: bool,
-        is_tie: bool,
         local_axis_inverted: bool,
         local_axis_from_end: bool,
         h: f64,
@@ -87,7 +86,6 @@ pub mod ffi {
         h: f64,
         hinge_start: bool,
         hinge_end: bool,
-        is_tie: bool,
         qx: f64,
         qy: f64,
         ea: f64,
@@ -124,6 +122,7 @@ pub mod ffi {
         exponent: i32,
         area: f64,
         inertia: f64,
+        all_analytical: bool,
     }
 
     struct CurvePointDto {
@@ -233,6 +232,7 @@ pub mod ffi {
         fn clone_document(document: &Document) -> Box<Document>;
         fn load_document(path: &str) -> Result<Box<Document>>;
         fn document_path(document: &Document) -> String;
+        fn document_migration_warning(document: &Document) -> String;
         fn document_revision(document: &Document) -> u64;
         fn document_target_node(document: &Document) -> u32;
         fn document_nodes(document: &Document) -> Vec<NodeDto>;
@@ -292,7 +292,7 @@ pub mod ffi {
             document: &mut Document,
             supports: Vec<ForceSupportReleaseDto>,
             hinges: Vec<ForceHingeCutDto>,
-            ties: Vec<u32>,
+            member_cuts: Vec<u32>,
             educational_rounding: bool,
             check_symmetry: bool,
             include_axial: bool,
@@ -301,7 +301,7 @@ pub mod ffi {
             document: &mut Document,
             supports: Vec<ForceSupportReleaseDto>,
             hinges: Vec<ForceHingeCutDto>,
-            ties: Vec<u32>,
+            member_cuts: Vec<u32>,
             educational_rounding: bool,
             check_symmetry: bool,
             include_axial: bool,
@@ -309,7 +309,7 @@ pub mod ffi {
         fn document_force_method_saved_supports(document: &Document)
             -> Vec<ForceSupportReleaseDto>;
         fn document_force_method_saved_hinges(document: &Document) -> Vec<ForceHingeCutDto>;
-        fn document_force_method_saved_ties(document: &Document) -> Vec<u32>;
+        fn document_force_method_saved_member_cuts(document: &Document) -> Vec<u32>;
         fn document_force_method_saved_options(document: &Document) -> ForceMethodOptionsDto;
         fn document_force_method_nodes(document: &Document, unit_case: i32) -> Vec<NodeDto>;
         fn document_force_method_rods(document: &Document) -> Vec<RodDto>;
@@ -359,7 +359,6 @@ pub mod ffi {
             h: f64,
             hinge_start: bool,
             hinge_end: bool,
-            is_tie: bool,
             ei_preset: i32,
             alpha_preset: i32,
         ) -> Result<()>;
@@ -473,6 +472,7 @@ pub struct Document {
     force_method_result: Option<ForceMethodResult>,
     floor_result: Option<FloorScheme>,
     revision: u64,
+    migration_warning: String,
 }
 
 pub struct ImportDraft {
@@ -502,6 +502,7 @@ fn new_document() -> Box<Document> {
         force_method_result: None,
         floor_result: None,
         revision: 0,
+        migration_warning: String::new(),
     })
 }
 
@@ -513,11 +514,20 @@ fn clone_document(document: &Document) -> Box<Document> {
         force_method_result: document.force_method_result.clone(),
         floor_result: document.floor_result.clone(),
         revision: document.revision,
+        migration_warning: document.migration_warning.clone(),
     })
 }
 
 fn load_document(path: &str) -> Result<Box<Document>, String> {
     let loaded = load_project_from_path(Path::new(path))?;
+    let migration_warning = if loaded.converted_members.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Стержни {} из старого проекта преобразованы в обычные стержни с шарнирами на обоих концах. Проверьте их EA и EI для расчёта МКЭ. Сохранённые варианты основной системы метода сил требуют проверки перед повторным расчётом.",
+            loaded.converted_members.join(", ")
+        )
+    };
     Ok(Box::new(Document {
         data: loaded.data,
         path: Some(loaded.path),
@@ -525,6 +535,7 @@ fn load_document(path: &str) -> Result<Box<Document>, String> {
         force_method_result: None,
         floor_result: None,
         revision: 0,
+        migration_warning,
     }))
 }
 
@@ -533,6 +544,10 @@ fn document_path(document: &Document) -> String {
         .path
         .as_ref()
         .map_or(String::new(), |path| path.to_string_lossy().into_owned())
+}
+
+fn document_migration_warning(document: &Document) -> String {
+    document.migration_warning.clone()
 }
 
 fn document_revision(document: &Document) -> u64 {
@@ -583,7 +598,6 @@ fn document_rods(document: &Document) -> Vec<ffi::RodDto> {
                 end: rod.end_node as u32,
                 hinge_start: rod.release_start_moment,
                 hinge_end: rod.release_end_moment,
-                is_tie: rod.is_tie,
                 local_axis_inverted: rod.local_axis_inverted,
                 local_axis_from_end: document
                     .data
@@ -640,6 +654,7 @@ fn document_stiffness_presets(document: &Document) -> Vec<ffi::StiffnessPresetDt
             exponent: preset.e.exponent,
             area: preset.area,
             inertia: preset.inertia,
+            all_analytical: preset.all_analytical,
         })
         .collect()
 }
@@ -722,6 +737,7 @@ fn document_replace_stiffness_presets(
                 },
                 area: item.area,
                 inertia: item.inertia,
+                all_analytical: item.all_analytical,
             };
             preset.validate()?;
             Ok(preset)
@@ -768,9 +784,6 @@ fn document_member_stiffness_display(document: &Document, index: u32) -> String 
     let Some(rod) = document.data.model.rods.get(index as usize) else {
         return "стержень не найден".into();
     };
-    if rod.is_tie {
-        return "идеальная нерастяжимая затяжка".into();
-    }
     let fem = document.data.fem.members.get(index as usize);
     let ea = document
         .data
@@ -782,15 +795,35 @@ fn document_member_stiffness_display(document: &Document, index: u32) -> String 
         .effective_member_ei(rod, fem.map_or(0.0, |item| item.ei));
     match (ea, ei) {
         (Ok((ea, ea_numeric)), Ok((ei, ei_numeric))) => {
-            let ea_symbol = if ea_numeric { "" } else { "·E₀" };
-            let ei_symbol = if ei_numeric {
+            let all_analytical = rod.stiffness_preset_id.is_some_and(|id| {
+                document
+                    .data
+                    .model
+                    .stiffness_presets
+                    .iter()
+                    .any(|preset| preset.id == id && preset.all_analytical)
+            });
+            let ea_symbol = if all_analytical {
+                "·E₀A₀"
+            } else if ea_numeric {
+                ""
+            } else {
+                "·E₀"
+            };
+            let ei_symbol = if all_analytical {
+                "·E₀I₀"
+            } else if ei_numeric {
                 ""
             } else if rod.stiffness_preset_id.is_some() {
                 "·E₀"
             } else {
                 "·EI₀"
             };
-            format!("EA={ea:.2}{ea_symbol}; EI={ei:.2}{ei_symbol}")
+            if rod.stiffness_preset_id.is_some() && ei_numeric {
+                format!("EA={ea:.2}; EI МКЭ={:.2}; EI МС={ei:.2}", ei * 1.0e-4)
+            } else {
+                format!("EA={ea:.2}{ea_symbol}; EI={ei:.2}{ei_symbol}")
+            }
         }
         (Err(error), _) | (_, Err(error)) => error,
     }
@@ -1180,7 +1213,7 @@ fn force_method_request_from_dtos(
     document: &Document,
     supports: Vec<ffi::ForceSupportReleaseDto>,
     hinges: Vec<ffi::ForceHingeCutDto>,
-    ties: Vec<u32>,
+    member_cuts: Vec<u32>,
     educational_rounding: bool,
     check_symmetry: bool,
     include_axial: bool,
@@ -1236,7 +1269,7 @@ fn force_method_request_from_dtos(
     let request = ForceMethodRequest {
         support_releases,
         hinge_cuts,
-        tie_releases: ties
+        member_cuts: member_cuts
             .into_iter()
             .map(|index| {
                 document
@@ -1244,9 +1277,8 @@ fn force_method_request_from_dtos(
                     .model
                     .rods
                     .get(index as usize)
-                    .filter(|rod| rod.is_tie)
                     .map(|rod| rod.id.clone())
-                    .ok_or_else(|| format!("Затяжка с индексом {index} не найдена"))
+                    .ok_or_else(|| format!("Стержень с индексом {index} не найден"))
             })
             .collect::<Result<Vec<_>, _>>()?,
         educational_rounding,
@@ -1260,7 +1292,7 @@ fn document_set_force_method_request(
     document: &mut Document,
     supports: Vec<ffi::ForceSupportReleaseDto>,
     hinges: Vec<ffi::ForceHingeCutDto>,
-    ties: Vec<u32>,
+    member_cuts: Vec<u32>,
     educational_rounding: bool,
     check_symmetry: bool,
     include_axial: bool,
@@ -1269,7 +1301,7 @@ fn document_set_force_method_request(
         document,
         supports,
         hinges,
-        ties,
+        member_cuts,
         educational_rounding,
         check_symmetry,
         include_axial,
@@ -1285,7 +1317,7 @@ fn document_solve_force_method(
     document: &mut Document,
     supports: Vec<ffi::ForceSupportReleaseDto>,
     hinges: Vec<ffi::ForceHingeCutDto>,
-    ties: Vec<u32>,
+    member_cuts: Vec<u32>,
     educational_rounding: bool,
     check_symmetry: bool,
     include_axial: bool,
@@ -1294,7 +1326,7 @@ fn document_solve_force_method(
         document,
         supports,
         hinges,
-        ties,
+        member_cuts,
         educational_rounding,
         check_symmetry,
         include_axial,
@@ -1377,14 +1409,14 @@ fn document_force_method_saved_hinges(document: &Document) -> Vec<ffi::ForceHing
         })
 }
 
-fn document_force_method_saved_ties(document: &Document) -> Vec<u32> {
+fn document_force_method_saved_member_cuts(document: &Document) -> Vec<u32> {
     document
         .data
         .force_method_request
         .as_ref()
         .map_or_else(Vec::new, |request| {
             request
-                .tie_releases
+                .member_cuts
                 .iter()
                 .filter_map(|id| {
                     document
@@ -1392,7 +1424,7 @@ fn document_force_method_saved_ties(document: &Document) -> Vec<u32> {
                         .model
                         .rods
                         .iter()
-                        .position(|rod| rod.is_tie && rod.id == *id)
+                        .position(|rod| rod.id == *id)
                         .map(|index| index as u32)
                 })
                 .collect()
@@ -1467,7 +1499,6 @@ fn document_force_method_rods(document: &Document) -> Vec<ffi::RodDto> {
                 end: rod.end_node as u32,
                 hinge_start: rod.release_start_moment,
                 hinge_end: rod.release_end_moment,
-                is_tie: rod.is_tie,
                 local_axis_inverted: rod.local_axis_inverted,
                 local_axis_from_end: result
                     .primary_model
@@ -1530,7 +1561,7 @@ fn document_force_method_curve(
     case.members
         .iter()
         .enumerate()
-        .filter(|(index, _)| stage == 2 || !result.released_tie_rods.contains(index))
+        .filter(|(index, _)| stage == 2 || !result.cut_members.contains(index))
         .flat_map(|(index, member)| {
             let reversed = result
                 .primary_model
@@ -1610,7 +1641,9 @@ fn document_force_method_details(document: &Document, section: u8) -> String {
         1 => {
             let mut text = String::from("EI, принятые в методе сил:\n");
             for (index, rod) in document.data.model.rods.iter().enumerate() {
-                if rod.is_tie { continue; }
+                if result.cut_members.contains(&index) {
+                    continue;
+                }
                 if let Ok((ei, numeric)) = force_method::effective_ei(
                     &document.data.model, &document.data.fem, index,
                 ) {
@@ -1629,8 +1662,10 @@ fn document_force_method_details(document: &Document, section: u8) -> String {
                     } else {
                         "коэффициент стержня"
                     };
-                    text.push_str(&format!("{}: {}{} ({})\n", rod.id, fmt(ei),
-                        if numeric { "" } else if rod.stiffness_preset_id.is_some() { "·E₀" } else { "·EI₀" }, source));
+                    let symbol = if numeric { "" } else if let Some(id) = rod.stiffness_preset_id {
+                        if document.data.model.stiffness_presets.iter().any(|preset| preset.id == id && preset.all_analytical) { "·E₀I₀" } else { "·E₀" }
+                    } else { "·EI₀" };
+                    text.push_str(&format!("{}: {}{} ({})\n", rod.id, fmt(ei), symbol, source));
                 }
             }
             text.push('\n');
@@ -1649,21 +1684,28 @@ fn document_force_method_details(document: &Document, section: u8) -> String {
             for (index, action) in result.actions.iter().enumerate() {
                 text.push_str(&format!("X{} = {}\n", index + 1, action.label));
             }
-            let symbolic_ei = document
-                .data
-                .model
-                .rods
-                .iter()
-                .enumerate()
-                .filter(|(_, rod)| !rod.is_tie)
-                .all(|(index, _)| {
-                    force_method::effective_ei(&document.data.model, &document.data.fem, index)
-                        .is_ok_and(|(_, numeric)| !numeric)
-                });
+            let model = &document.data.model;
+            let active_rods = model.rods.iter().enumerate()
+                .filter(|(index, _)| !result.cut_members.contains(index))
+                .collect::<Vec<_>>();
+            let symbolic_ei = active_rods.iter().all(|(index, _)| {
+                force_method::effective_ei(model, &document.data.fem, *index)
+                    .is_ok_and(|(_, numeric)| !numeric)
+            });
             let (bending_label, axial_label) = if symbolic_ei {
-                let base = if document.data.model.rods.iter().filter(|rod| !rod.is_tie).all(|rod| rod.stiffness_preset_id.is_some()) { "E₀" } else { "EI₀" };
+                let base = if active_rods.iter().all(|(_, rod)| {
+                    rod.stiffness_preset_id.is_some_and(|id| {
+                        model.stiffness_presets.iter().any(|preset| preset.id == id && preset.all_analytical)
+                    })
+                }) {
+                    "E₀I₀"
+                } else if active_rods.iter().all(|(_, rod)| rod.stiffness_preset_id.is_some()) {
+                    "E₀"
+                } else {
+                    "EI₀"
+                };
                 text.push_str(&format!("Вклады указаны как коэффициенты при общем множителе 1/{base}.\n\n"));
-                (if base == "E₀" { "M·m: коэф. при 1/E₀" } else { "M·m: коэф. при 1/EI₀" }, "N·n/EA")
+                (match base { "E₀I₀" => "M·m: коэф. при 1/(E₀I₀)", "E₀" => "M·m: коэф. при 1/E₀", _ => "M·m: коэф. при 1/EI₀" }, "N·n/EA")
             } else if result.educational_rounding && result.flexibility_scale != 1.0 {
                 text.push_str(&format!(
                     "Все вклады и уравнения умножены на EI_ref = {} перед округлением.\n\n",
@@ -2182,20 +2224,9 @@ fn document_set_rod(
     h: f64,
     hinge_start: bool,
     hinge_end: bool,
-    is_tie: bool,
     ei_preset: i32,
     alpha_preset: i32,
 ) -> Result<(), String> {
-    if is_tie
-        && document
-            .data
-            .fem
-            .members
-            .get(index as usize)
-            .is_some_and(|member| !member.point_loads.is_empty())
-    {
-        return Err("Сначала удалите сосредоточенные нагрузки с затяжки".into());
-    }
     let old = document.data.model.clone();
     let mut rod = old
         .rods
@@ -2222,7 +2253,6 @@ fn document_set_rod(
     } else {
         hinge_end
     };
-    rod.is_tie = is_tie;
     rod.rigidity_preset_id = (ei_preset >= 0).then_some(ei_preset as u32);
     rod.thermal_preset_id = (alpha_preset >= 0).then_some(alpha_preset as u32);
     document.data.model.rods[index as usize] = rod;
@@ -2350,18 +2380,6 @@ fn document_replace_geometry(
                 index + 1
             ));
         }
-        if rod.is_tie
-            && (rod.hinge_start
-                || rod.hinge_end
-                || rod.qx != 0.0
-                || rod.qy != 0.0
-                || rod.has_temperature)
-        {
-            return Err(format!(
-                "затяжка в строке {} передаёт только продольную силу",
-                index + 1
-            ));
-        }
     }
     for (index, load) in point_loads.iter().enumerate() {
         if load.rod as usize >= rods.len()
@@ -2373,12 +2391,6 @@ fn document_replace_geometry(
         {
             return Err(format!(
                 "сосредоточенная нагрузка в строке {} некорректна",
-                index + 1
-            ));
-        }
-        if rods[load.rod as usize].is_tie {
-            return Err(format!(
-                "сосредоточенная нагрузка в строке {} задана на затяжке",
                 index + 1
             ));
         }
@@ -2417,7 +2429,6 @@ fn document_replace_geometry(
             rod.section_height = item.h;
             rod.release_start_moment = item.hinge_start;
             rod.release_end_moment = item.hinge_end;
-            rod.is_tie = item.is_tie;
             rod.temperature = item.has_temperature.then_some(TemperatureLoad {
                 upper_or_left: item.t_upper,
                 lower_or_right: item.t_lower,
@@ -2672,16 +2683,6 @@ fn document_set_fem_rod(
     if ![qx, qy, ea, ei].iter().all(|value| value.is_finite()) || ea < 0.0 || ei < 0.0 {
         return Err("нагрузки должны быть конечными, жёсткости неотрицательными".into());
     }
-    if document
-        .data
-        .model
-        .rods
-        .get(index as usize)
-        .is_some_and(|rod| rod.is_tie)
-        && (qx.abs() > 1e-12 || qy.abs() > 1e-12)
-    {
-        return Err("Затяжка передаёт только продольную силу; нагрузку задайте в узлах".into());
-    }
     document.data.fem.reconcile(&document.data.model);
     let previous_ei = document
         .data
@@ -2723,15 +2724,6 @@ fn document_add_point_load(
     fy: f64,
     mz: f64,
 ) -> Result<(), String> {
-    if document
-        .data
-        .model
-        .rods
-        .get(rod as usize)
-        .is_some_and(|member| member.is_tie)
-    {
-        return Err("На затяжке нельзя задать промежуточную нагрузку; задайте её в узле".into());
-    }
     if !(0.0..=1.0).contains(&xi) || ![fx, fy, mz].iter().all(|value| value.is_finite()) {
         return Err("положение должно быть от 0 до 1, нагрузки конечными".into());
     }
@@ -3132,6 +3124,7 @@ fn import_draft_nodes(draft: &ImportDraft) -> Vec<ffi::NodeDto> {
         force_method_result: None,
         floor_result: None,
         revision: 0,
+        migration_warning: String::new(),
     };
     document_nodes(&temp)
 }
@@ -3148,6 +3141,7 @@ fn import_draft_rods(draft: &ImportDraft) -> Vec<ffi::RodDto> {
         force_method_result: None,
         floor_result: None,
         revision: 0,
+        migration_warning: String::new(),
     };
     document_rods(&temp)
 }
@@ -3303,6 +3297,7 @@ mod tests {
                 exponent: 3,
                 area: 1600.0,
                 inertia: 213333.33,
+                all_analytical: false,
             }],
         )
         .unwrap();
@@ -3359,20 +3354,7 @@ mod tests {
             mz: 0.0,
         });
         let before = document_manual_curve(&document, 0);
-        document_set_rod(
-            &mut document,
-            0,
-            "AB",
-            1,
-            0,
-            0.5,
-            false,
-            false,
-            false,
-            -1,
-            -1,
-        )
-        .unwrap();
+        document_set_rod(&mut document, 0, "AB", 1, 0, 0.5, false, false, -1, -1).unwrap();
         let after = document_manual_curve(&document, 0);
         assert_eq!(before[0].value, after[40].value);
         assert_eq!(before[20].value, after[20].value);
@@ -3388,35 +3370,9 @@ mod tests {
         document_add_node(&mut document, "C", 2.0, 0.0).unwrap();
         document_add_rod(&mut document, "AB", 0, 1).unwrap();
         document_add_rod(&mut document, "BC", 1, 2).unwrap();
-        document_set_rod(
-            &mut document,
-            0,
-            "AB",
-            0,
-            1,
-            0.5,
-            false,
-            true,
-            false,
-            -1,
-            -1,
-        )
-        .unwrap();
+        document_set_rod(&mut document, 0, "AB", 0, 1, 0.5, false, true, -1, -1).unwrap();
         assert!(document.data.model.is_internal_hinge_node(1));
-        document_set_rod(
-            &mut document,
-            0,
-            "AB",
-            1,
-            0,
-            0.5,
-            false,
-            true,
-            false,
-            -1,
-            -1,
-        )
-        .unwrap();
+        document_set_rod(&mut document, 0, "AB", 1, 0, 0.5, false, true, -1, -1).unwrap();
         assert!(document.data.model.rods[0].release_start_moment);
         assert!(!document.data.model.rods[0].release_end_moment);
         assert!(document.data.model.is_internal_hinge_node(1));
@@ -3587,7 +3543,6 @@ mod tests {
                 h: rod.h,
                 hinge_start: rod.hinge_start,
                 hinge_end: rod.hinge_end,
-                is_tie: rod.is_tie,
                 qx: rod.qx,
                 qy: rod.qy,
                 ea: rod.ea,

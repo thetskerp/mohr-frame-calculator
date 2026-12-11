@@ -66,6 +66,14 @@ QCheckBox *numericCheck(QTableWidget *table, int row, int column) {
   return table->cellWidget(row, column)->findChild<QCheckBox *>("numeric");
 }
 
+QCheckBox *analyticalCheck(QTableWidget *table, int row) {
+  return table->cellWidget(row, 5)->findChild<QCheckBox *>("analytical");
+}
+
+QStackedWidget *geometryStack(QTableWidget *table, int row, int column) {
+  return qobject_cast<QStackedWidget *>(table->cellWidget(row, column));
+}
+
 QStackedWidget *valueStack(QTableWidget *table, int row) {
   return qobject_cast<QStackedWidget *>(table->cellWidget(row, 2));
 }
@@ -98,6 +106,41 @@ QStackedWidget *makeValue(bool numeric, double factor, double mantissa, int expo
   stack->addWidget(direct);
   stack->setCurrentIndex(numeric ? 1 : 0);
   return stack;
+}
+
+QStackedWidget *makeGeometryValue(bool analytical, double value, double numericDefault,
+                                      const QString &symbol) {
+  auto *stack = new QStackedWidget;
+  auto *direct = new NumberInput(analytical ? numericDefault : value, true);
+  direct->setObjectName("numericValue");
+  stack->addWidget(direct);
+  auto *symbolic = new QWidget;
+  auto *layout = new QHBoxLayout(symbolic);
+  layout->setContentsMargins(3, 1, 3, 1);
+  auto *factor = new NumberInput(analytical ? value : 1.0, true);
+  factor->setObjectName("factorValue");
+  layout->addWidget(factor, 1);
+  layout->addWidget(new QLabel(symbol));
+  stack->addWidget(symbolic);
+  stack->setCurrentIndex(analytical ? 1 : 0);
+  return stack;
+}
+
+QWidget *makeAnalyticalCheck(QStackedWidget *e, QStackedWidget *a, QStackedWidget *i,
+                             bool analytical) {
+  auto *container = new QWidget;
+  auto *layout = new QHBoxLayout(container);
+  layout->setContentsMargins(3, 0, 3, 0);
+  auto *check = new QCheckBox;
+  check->setObjectName("analytical");
+  check->setChecked(analytical);
+  layout->addWidget(check, 0, Qt::AlignCenter);
+  QObject::connect(check, &QCheckBox::toggled, container, [e, a, i](bool enabled) {
+    e->setCurrentIndex(enabled ? 0 : 1);
+    a->setCurrentIndex(enabled ? 1 : 0);
+    i->setCurrentIndex(enabled ? 1 : 0);
+  });
+  return container;
 }
 
 QWidget *makeCheck(QStackedWidget *stack, bool numeric) {
@@ -133,7 +176,7 @@ StiffnessEditor::StiffnessEditor(mohr::Document &document, Mode mode, QWidget *p
   auto *hint = new QLabel;
   hint->setWordWrap(true);
   if (mode == Mode::Stiffness) {
-    hint->setText(tr("Для E без галочки указывается коэффициент при общем E₀; с галочкой — численное E в виде мантиссы × 10ⁿ. A и I всегда задаются численно. Набор начинает действовать только после назначения стержню."));
+    hint->setText(tr("Без галочки задаются численные E, A, I. С галочкой вводятся только коэффициенты при E₀, A₀, I₀; численные значения скрыты и не используются. Для МКЭ статически неопределимой рамы нужны численные жёсткости."));
   } else if (mode == Mode::Thermal) {
     hint->setText(tr("Без галочки указывается коэффициент при общем α; с галочкой — численное α в виде мантиссы × 10ⁿ. Назначение стержням выполняется в отдельной таблице."));
   } else {
@@ -158,7 +201,7 @@ StiffnessEditor::StiffnessEditor(mohr::Document &document, Mode mode, QWidget *p
   if (mode == Mode::Stiffness) {
     table_->setColumnCount(6);
     table_->setHorizontalHeaderLabels({tr("№"), tr("Имя"), "E", "A", "I",
-                                       tr("E задано численно")});
+                                       tr("Задано аналитически")});
     for (const auto &preset : mohr::document_stiffness_presets(document_))
       addStiffnessRow(preset);
     if (!table_->rowCount()) {
@@ -171,6 +214,7 @@ StiffnessEditor::StiffnessEditor(mohr::Document &document, Mode mode, QWidget *p
       preset.exponent = 3;
       preset.area = 1600.0;
       preset.inertia = 213333.33;
+      preset.all_analytical = false;
       addStiffnessRow(preset);
     }
   } else if (mode == Mode::Thermal) {
@@ -213,15 +257,9 @@ StiffnessEditor::StiffnessEditor(mohr::Document &document, Mode mode, QWidget *p
       thermalBox->setCurrentIndex(std::max(0, thermalBox->findData(rods[row].alpha_preset)));
       table_->setCellWidget(row, 2, thermalBox);
       table_->setItem(row, 3, item(QString(), false));
-      if (rods[row].is_tie) {
-        stiffnessBox->setEnabled(false);
-        thermalBox->setEnabled(false);
-        table_->item(row, 3)->setText(tr("Идеальная затяжка: EA, EI и α не используются"));
-      } else {
-        connect(stiffnessBox, &QComboBox::currentIndexChanged, this,
-                [this, row] { refreshEffective(row); });
-        refreshEffective(row);
-      }
+      connect(stiffnessBox, &QComboBox::currentIndexChanged, this,
+              [this, row] { refreshEffective(row); });
+      refreshEffective(row);
     }
   }
   table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
@@ -250,12 +288,15 @@ void StiffnessEditor::addStiffnessRow(const mohr::StiffnessPresetDto &preset) {
   table_->setRowHeight(row, 46);
   table_->setItem(row, 0, item(QString::number(preset.id), false));
   table_->setItem(row, 1, item(qs(preset.name)));
-  auto *stack = makeValue(preset.numeric, preset.factor, preset.mantissa, preset.exponent,
-                          tr("· E₀"), true);
-  table_->setCellWidget(row, 2, stack);
-  table_->setCellWidget(row, 3, new NumberInput(preset.area, true));
-  table_->setCellWidget(row, 4, new NumberInput(preset.inertia, true));
-  table_->setCellWidget(row, 5, makeCheck(stack, preset.numeric));
+  auto *e = makeValue(preset.numeric, preset.factor,
+                      preset.all_analytical ? 12.0 : preset.mantissa,
+                      preset.all_analytical ? 3 : preset.exponent, tr("· E₀"), true);
+  auto *a = makeGeometryValue(preset.all_analytical, preset.area, 1600.0, tr("· A₀"));
+  auto *i = makeGeometryValue(preset.all_analytical, preset.inertia, 213333.33, tr("· I₀"));
+  table_->setCellWidget(row, 2, e);
+  table_->setCellWidget(row, 3, a);
+  table_->setCellWidget(row, 4, i);
+  table_->setCellWidget(row, 5, makeAnalyticalCheck(e, a, i, preset.all_analytical));
 }
 
 void StiffnessEditor::addThermalRow(const mohr::PropertyDto &preset) {
@@ -287,6 +328,7 @@ void StiffnessEditor::setCount(int count) {
       preset.exponent = 3;
       preset.area = 1600.0;
       preset.inertia = 213333.33;
+      preset.all_analytical = false;
       addStiffnessRow(preset);
     } else {
       mohr::PropertyDto preset;
@@ -310,10 +352,16 @@ void StiffnessEditor::refreshEffective(int row) {
   } else {
     for (const auto &preset : mohr::document_stiffness_presets(document_)) {
       if (static_cast<int>(preset.id) != id) continue;
-      if (preset.numeric) {
+      if (preset.all_analytical) {
+        text = tr("EA=%1·E₀A₀; EI=%2·E₀I₀")
+                   .arg(compact(preset.factor * preset.area),
+                        compact(preset.factor * preset.inertia));
+      } else if (preset.numeric) {
         const double e = preset.mantissa * std::pow(10.0, preset.exponent);
-        text = tr("EA=%1; EI=%2").arg(compact(e * preset.area),
-                                         compact(e * preset.inertia));
+        text = tr("EA=%1; EI МКЭ=%2; EI МС=%3")
+                   .arg(compact(e * preset.area),
+                        compact(e * preset.inertia * 1.0e-4),
+                        compact(e * preset.inertia));
       } else {
         text = tr("EA=%1·E₀; EI=%2·E₀").arg(compact(preset.factor * preset.area),
                                                compact(preset.factor * preset.inertia));
@@ -335,12 +383,15 @@ void StiffnessEditor::accept() {
         if (name.isEmpty()) name = tr("Жёсткость %1").arg(preset.id);
         preset.name = utf8(name);
         const auto *stack = valueStack(table_, row);
-        preset.numeric = numericCheck(table_, row, 5)->isChecked();
+        preset.all_analytical = analyticalCheck(table_, row)->isChecked();
+        preset.numeric = stack->currentIndex() == 1;
         preset.factor = stack->findChild<QDoubleSpinBox *>("factor")->value();
-        preset.mantissa = stack->findChild<QDoubleSpinBox *>("mantissa")->value();
-        preset.exponent = stack->findChild<QSpinBox *>("exponent")->value();
-        preset.area = qobject_cast<QDoubleSpinBox *>(table_->cellWidget(row, 3))->value();
-        preset.inertia = qobject_cast<QDoubleSpinBox *>(table_->cellWidget(row, 4))->value();
+        preset.mantissa = preset.all_analytical ? 0.0 : stack->findChild<QDoubleSpinBox *>("mantissa")->value();
+        preset.exponent = preset.all_analytical ? 0 : stack->findChild<QSpinBox *>("exponent")->value();
+        auto *a = geometryStack(table_, row, 3);
+        auto *i = geometryStack(table_, row, 4);
+        preset.area = a->findChild<QDoubleSpinBox *>(preset.all_analytical ? "factorValue" : "numericValue")->value();
+        preset.inertia = i->findChild<QDoubleSpinBox *>(preset.all_analytical ? "factorValue" : "numericValue")->value();
         presets.push_back(std::move(preset));
       }
       mohr::document_replace_stiffness_presets(document_, std::move(presets));

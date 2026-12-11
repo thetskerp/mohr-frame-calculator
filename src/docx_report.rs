@@ -127,11 +127,7 @@ pub fn build_fem_word_report(
                     (r.start_node, r.end_node)
                 };
                 vec![
-                    if r.is_tie {
-                        format!("{} (затяжка)", r.id)
-                    } else {
-                        r.id.clone()
-                    },
+                    r.id.clone(),
                     model.nodes[r.start_node].id.clone(),
                     model.nodes[r.end_node].id.clone(),
                     format!(
@@ -139,12 +135,12 @@ pub fn build_fem_word_report(
                         model.nodes[axis_start].id, model.nodes[axis_end].id
                     ),
                     format_number(model.rod_length(r).unwrap_or(0.0)),
-                    if r.is_tie || r.release_start_moment {
+                    if r.release_start_moment {
                         "шарнир".into()
                     } else {
                         "жёстко".into()
                     },
-                    if r.is_tie || r.release_end_moment {
+                    if r.release_end_moment {
                         "шарнир".into()
                     } else {
                         "жёстко".into()
@@ -202,36 +198,56 @@ pub fn build_fem_word_report(
             .iter()
             .enumerate()
             .map(|(index, m)| {
-                let ei = if model.rods[index].is_tie {
-                    "—".to_string()
-                } else {
+                let ei = {
                     let (value, numeric) = model.effective_member_ei(&model.rods[index], m.ei)?;
                     if numeric {
-                        format_number(value)
-                    } else {
-                        let base = if model.rods[index].stiffness_preset_id.is_some() {
-                            "E₀"
+                        let fem_ei = if model.rods[index].stiffness_preset_id.is_some() {
+                            value * 1.0e-4
                         } else {
-                            "EI₀"
+                            value
+                        };
+                        format_number(fem_ei)
+                    } else {
+                        let base = model.rods[index]
+                            .stiffness_preset_id
+                            .and_then(|id| {
+                                model
+                                    .stiffness_presets
+                                    .iter()
+                                    .find(|preset| preset.id == id)
+                            })
+                            .map_or("EI₀", |preset| {
+                                if preset.all_analytical {
+                                    "E₀I₀"
+                                } else {
+                                    "E₀"
+                                }
+                            });
+                        format!("{} · {base}", format_number(value))
+                    }
+                };
+                let ea = {
+                    let (value, numeric) = model.effective_member_ea(&model.rods[index], m.ea)?;
+                    if numeric {
+                        format_number(value)
+                    } else if let Some(id) = model.rods[index].stiffness_preset_id {
+                        let base = if model
+                            .stiffness_presets
+                            .iter()
+                            .any(|preset| preset.id == id && preset.all_analytical)
+                        {
+                            "E₀A₀"
+                        } else {
+                            "E₀"
                         };
                         format!("{} · {base}", format_number(value))
+                    } else {
+                        "—".into()
                     }
                 };
                 Ok(vec![
                     m.id.clone(),
-                    if model.rods[index].is_tie {
-                        "идеальная связь".into()
-                    } else {
-                        let (value, numeric) =
-                            model.effective_member_ea(&model.rods[index], m.ea)?;
-                        if numeric {
-                            format_number(value)
-                        } else if model.rods[index].stiffness_preset_id.is_some() {
-                            format!("{} · E₀", format_number(value))
-                        } else {
-                            "—".into()
-                        }
-                    },
+                    ea,
                     ei,
                     format_number(m.qx),
                     format_number(m.qy),
@@ -444,7 +460,7 @@ fn append_force_method_sections(
         .rods
         .iter()
         .enumerate()
-        .filter(|(_, rod)| !rod.is_tie)
+        .filter(|(index, _)| !result.cut_members.contains(index))
         .map(|(index, rod)| {
             let (value, numeric) = effective_ei(model, input, index)?;
             Ok(vec![
@@ -455,8 +471,16 @@ fn append_force_method_sections(
                     format!(
                         "{} · {}",
                         format_number(value),
-                        if rod.stiffness_preset_id.is_some() {
-                            "E₀"
+                        if let Some(id) = rod.stiffness_preset_id {
+                            if model
+                                .stiffness_presets
+                                .iter()
+                                .any(|preset| preset.id == id && preset.all_analytical)
+                            {
+                                "E₀I₀"
+                            } else {
+                                "E₀"
+                            }
                         } else {
                             "EI₀"
                         }
@@ -490,13 +514,27 @@ fn append_force_method_sections(
         .rods
         .iter()
         .enumerate()
-        .filter(|(_, rod)| !rod.is_tie)
+        .filter(|(index, _)| !result.cut_members.contains(index))
         .all(|(index, _)| effective_ei(model, input, index).is_ok_and(|(_, numeric)| !numeric))
     {
-        let base = if model
+        let active_rods = model
             .rods
             .iter()
-            .filter(|rod| !rod.is_tie)
+            .enumerate()
+            .filter(|(index, _)| !result.cut_members.contains(index))
+            .map(|(_, rod)| rod)
+            .collect::<Vec<_>>();
+        let base = if active_rods.iter().all(|rod| {
+            rod.stiffness_preset_id.is_some_and(|id| {
+                model
+                    .stiffness_presets
+                    .iter()
+                    .any(|preset| preset.id == id && preset.all_analytical)
+            })
+        }) {
+            "E₀I₀"
+        } else if active_rods
+            .iter()
             .all(|rod| rod.stiffness_preset_id.is_some())
         {
             "E₀"
@@ -530,23 +568,26 @@ fn append_force_method_sections(
 
     body.push_str(&heading("2. Основная система", 1));
     body.push_str(&paragraph(
-        "Каждая снятая связь заменена неизвестным усилием Xᵢ. Разрез внутреннего шарнира образует два независимых узла с одинаковыми координатами; силы на их сторонах равны по модулю и противоположны. Затяжка после снятия показана серым пунктиром: в основной системе она не передаёт усилие, а заменяющие силы на её концах равны по модулю и противоположны. На изображении совпадающие узлы накладываются друг на друга, поэтому состав ветвей указан в таблице.",
+        "Каждая снятая связь заменена неизвестным усилием Xᵢ. Разрез внутреннего шарнира образует два независимых узла с одинаковыми координатами; силы на их сторонах равны по модулю и противоположны. На изображении совпадающие узлы накладываются друг на друга, поэтому состав ветвей указан в таблице.",
         None,
         false,
     ));
-    for &rod_index in &result.released_tie_rods {
-        let rod = result
-            .primary_model
-            .rods
-            .get(rod_index)
-            .ok_or("не найдена снятая затяжка")?;
-        let start = &result.primary_model.nodes[rod.start_node];
-        let end = &result.primary_model.nodes[rod.end_node];
+    if !result.cut_members.is_empty() {
         body.push_str(&paragraph(
-            &format!("Затяжка {} ({}–{}) снята в основной системе. Положительное заменяющее усилие действует на {} в сторону {}, а на {} — в сторону {}.", rod.id, start.id, end.id, start.id, end.id, end.id, start.id),
+            "Разрезанный двухшарнирный стержень в основной и единичных системах не передаёт усилия и заменён парой равных противоположных осевых сил. В учебной основной системе принято нулевое изменение расстояния между его концами: вклад L/EA не вводится, а X допускает оба знака. Поэтому результат может отличаться от МКЭ, где этому стержню задана конечная EA.",
             None,
             false,
         ));
+        for &index in &result.cut_members {
+            let rod = &result.primary_model.rods[index];
+            let start = &result.primary_model.nodes[rod.start_node].id;
+            let end = &result.primary_model.nodes[rod.end_node].id;
+            body.push_str(&paragraph(
+                &format!("Стержень {} ({}–{}) разрезан; положительная сила X направлена от {} к {} в начале и от {} к {} в конце.", rod.id, start, end, start, end, end, start),
+                None,
+                false,
+            ));
+        }
     }
     append_method_image(
         body,
@@ -556,18 +597,18 @@ fn append_force_method_sections(
             &result.primary_model,
             &result.primary_input,
             &result.actions,
-            &result.released_tie_rods,
+            &result.cut_members,
         )?,
     );
     append_method_image(
         body,
         images,
         "Основная система под заданной нагрузкой",
-        render_unified_scheme_png_with_inactive_ties(
+        render_unified_scheme_png_with_inactive_members(
             &result.primary_model,
             &result.primary_input,
             &result.primary_actual,
-            &result.released_tie_rods,
+            &result.cut_members,
         )?,
     );
     append_fem_reactions(
@@ -610,7 +651,7 @@ fn append_force_method_sections(
         .rods
         .iter()
         .enumerate()
-        .map(|(rod_index, rod)| {
+        .map(|(index, rod)| {
             vec![
                 rod.id.clone(),
                 result.primary_model.nodes[rod.start_node].id.clone(),
@@ -627,14 +668,10 @@ fn append_force_method_sections(
                     "нет"
                 }
                 .into(),
-                if rod.is_tie {
-                    if result.released_tie_rods.contains(&rod_index) {
-                        "затяжка снята"
-                    } else {
-                        "затяжка активна"
-                    }
+                if result.cut_members.contains(&index) {
+                    "разрезан"
                 } else {
-                    "рамный стержень"
+                    "стержень"
                 }
                 .into(),
             ]
@@ -713,11 +750,11 @@ fn append_force_method_sections(
             body,
             images,
             &format!("Единичные силы для X{}", index + 1),
-            render_unified_scheme_png_with_inactive_ties(
+            render_unified_scheme_png_with_inactive_members(
                 &result.primary_model,
                 &unit_input,
                 case,
-                &result.released_tie_rods,
+                &result.cut_members,
             )?,
         );
         append_fem_reactions(
@@ -818,7 +855,12 @@ fn append_force_method_sections(
             } else {
                 &result.unit_cases[col]
             };
-            for (rod_index, term) in rod_terms.iter().enumerate() {
+            for term in rod_terms {
+                let rod_index = model
+                    .rods
+                    .iter()
+                    .position(|rod| rod.id == term.rod_id)
+                    .ok_or_else(|| format!("стержень {} не найден в модели", term.rod_id))?;
                 body.push_str(&method_piecewise_product_details(
                     &left.members[rod_index],
                     &right.members[rod_index],
@@ -2004,10 +2046,6 @@ fn append_component_static_equations(
     model: &StructuralModel,
     input: &FemProject,
 ) -> Result<(), String> {
-    if model.rods.iter().any(|rod| rod.is_tie) {
-        body.push_str(&paragraph("Разложение реакций только по уравнениям статики для системы с затяжкой здесь не приводится; реакции и узловой баланс показаны по результату МКЭ.", None, false));
-        return Ok(());
-    }
     let mut component_of = vec![usize::MAX; model.rods.len()];
     let mut component_count = 0;
     for first in 0..model.rods.len() {
@@ -2426,15 +2464,15 @@ fn render_fem_epure_png(
 }
 
 fn render_fem_scheme_png(model: &StructuralModel, input: &FemProject) -> Result<Vec<u8>, String> {
-    render_fem_scheme_png_with_inactive_ties(model, input, &[])
+    render_fem_scheme_png_with_inactive_members(model, input, &[])
 }
 
-fn render_fem_scheme_png_with_inactive_ties(
+fn render_fem_scheme_png_with_inactive_members(
     model: &StructuralModel,
     input: &FemProject,
-    inactive_ties: &[usize],
+    inactive_members: &[usize],
 ) -> Result<Vec<u8>, String> {
-    let base = render_scheme_png_with_inactive_ties(model, inactive_ties)?;
+    let base = render_scheme_png_with_inactive_members(model, inactive_members)?;
     let mut image = image::load_from_memory(&base)
         .map_err(|error| format!("не удалось открыть изображение схемы: {error}"))?
         .to_rgb8();
@@ -2565,21 +2603,13 @@ fn render_fem_scheme_png_with_inactive_ties(
     Ok(bytes.into_inner())
 }
 
-fn render_unified_scheme_png(
-    model: &StructuralModel,
-    input: &FemProject,
-    actual: &LoadCaseResult,
-) -> Result<Vec<u8>, String> {
-    render_unified_scheme_png_with_inactive_ties(model, input, actual, &[])
-}
-
 fn render_method_primary_actions_png(
     model: &StructuralModel,
     input: &FemProject,
     actions: &[ReleasedAction],
-    inactive_ties: &[usize],
+    inactive_members: &[usize],
 ) -> Result<Vec<u8>, String> {
-    let base = render_fem_scheme_png_with_inactive_ties(model, input, inactive_ties)?;
+    let base = render_fem_scheme_png_with_inactive_members(model, input, inactive_members)?;
     let mut image = image::load_from_memory(&base)
         .map_err(|error| format!("не удалось открыть основную систему: {error}"))?
         .to_rgb8();
@@ -2621,6 +2651,19 @@ fn render_method_primary_actions_png(
                     as i32,
             );
             let label = format!("X{} = 1", index + 1);
+            if action.cut_rod.is_some() {
+                let force = (load.fx, -load.fy);
+                let magnitude = force.0.hypot(force.1);
+                if magnitude > 1e-10 {
+                    let tail = (
+                        (f64::from(p.0) - force.0 / magnitude * 65.0).round() as i32,
+                        (f64::from(p.1) - force.1 / magnitude * 65.0).round() as i32,
+                    );
+                    draw_report_arrow(&mut image, tail, p, color, 3);
+                    draw_text(&mut image, &label, (tail.0 + 8, tail.1 - 25), 2, color);
+                }
+                continue;
+            }
             if load.fx.abs() > 1e-10 {
                 let sign = load.fx.signum() as i32;
                 let y = p.1 + (index as i32 % 3 - 1) * 16;
@@ -2646,13 +2689,21 @@ fn render_method_primary_actions_png(
     Ok(bytes.into_inner())
 }
 
-fn render_unified_scheme_png_with_inactive_ties(
+fn render_unified_scheme_png(
     model: &StructuralModel,
     input: &FemProject,
     actual: &LoadCaseResult,
-    inactive_ties: &[usize],
 ) -> Result<Vec<u8>, String> {
-    let base = render_fem_scheme_png_with_inactive_ties(model, input, inactive_ties)?;
+    render_unified_scheme_png_with_inactive_members(model, input, actual, &[])
+}
+
+fn render_unified_scheme_png_with_inactive_members(
+    model: &StructuralModel,
+    input: &FemProject,
+    actual: &LoadCaseResult,
+    inactive_members: &[usize],
+) -> Result<Vec<u8>, String> {
+    let base = render_fem_scheme_png_with_inactive_members(model, input, inactive_members)?;
     let mut image = image::load_from_memory(&base)
         .map_err(|error| format!("не удалось открыть расчётную схему: {error}"))?
         .to_rgb8();
@@ -2693,27 +2744,44 @@ fn render_unified_scheme_png_with_inactive_ties(
     let axis_color = Rgb([60, 70, 80]);
     for (node, data) in model.nodes.iter().zip(&input.nodes) {
         let p = point(node.position.x, node.position.y);
-        if data.fx.abs() > 1e-10 {
-            let sign = data.fx.signum() as i32;
-            draw_report_arrow(&mut image, (p.0 - sign * 55, p.1), p, load_color, 3);
+        let force = (data.fx, -data.fy);
+        let magnitude = force.0.hypot(force.1);
+        if !inactive_members.is_empty() && magnitude > 1e-10 {
+            let tail = (
+                (f64::from(p.0) - force.0 / magnitude * 55.0).round() as i32,
+                (f64::from(p.1) - force.1 / magnitude * 55.0).round() as i32,
+            );
+            draw_report_arrow(&mut image, tail, p, load_color, 3);
             draw_text(
                 &mut image,
-                &format!("FX {:.2}", data.fx.abs()),
-                (p.0 - 35, p.1 - 31),
+                &format!("F {:.2}", magnitude),
+                (tail.0 + 8, tail.1 - 25),
                 2,
                 load_color,
             );
-        }
-        if data.fy.abs() > 1e-10 {
-            let sign = data.fy.signum() as i32;
-            draw_report_arrow(&mut image, (p.0, p.1 + sign * 55), p, load_color, 3);
-            draw_text(
-                &mut image,
-                &format!("FY {:.2}", data.fy.abs()),
-                (p.0 + 13, p.1 - 28),
-                2,
-                load_color,
-            );
+        } else {
+            if data.fx.abs() > 1e-10 {
+                let sign = data.fx.signum() as i32;
+                draw_report_arrow(&mut image, (p.0 - sign * 55, p.1), p, load_color, 3);
+                draw_text(
+                    &mut image,
+                    &format!("FX {:.2}", data.fx.abs()),
+                    (p.0 - 35, p.1 - 31),
+                    2,
+                    load_color,
+                );
+            }
+            if data.fy.abs() > 1e-10 {
+                let sign = data.fy.signum() as i32;
+                draw_report_arrow(&mut image, (p.0, p.1 + sign * 55), p, load_color, 3);
+                draw_text(
+                    &mut image,
+                    &format!("FY {:.2}", data.fy.abs()),
+                    (p.0 + 13, p.1 - 28),
+                    2,
+                    load_color,
+                );
+            }
         }
         if data.mz.abs() > 1e-10 {
             draw_report_moment(&mut image, p, data.mz.signum(), load_color);
@@ -3229,12 +3297,21 @@ fn build_document_xml(
 
     body.push_str(&heading("Исходные данные", 1));
     if force_present {
-        let description = if model
+        let description = if model.rods.iter().any(|rod| {
+            rod.stiffness_preset_id.is_some_and(|id| {
+                model
+                    .stiffness_presets
+                    .iter()
+                    .any(|preset| preset.id == id && preset.all_analytical)
+            })
+        }) {
+            "Аналитические наборы задают E = kₑ·E₀, A = kₐ·A₀, I = kᵢ·I₀. Изгибная жёсткость EI = kₑkᵢ·E₀I₀; продольная EA = kₑkₐ·E₀A₀. Для статически неопределимого расчёта МКЭ нужны численные жёсткости.".to_string()
+        } else if model
             .rods
             .iter()
             .any(|rod| rod.stiffness_preset_id.is_some())
         {
-            "Назначенные наборы E/A/I задают EI = E·I и EA = E·A. Без отметки «Задано численно» E = kₑ·E₀; с отметкой E задано числом. Прежние наборы EI сохраняются для стержней без нового назначения.".to_string()
+            "Численные наборы E/A/I задают EA = E·A. Для МКЭ E вводится в кН/см², A в см², I в см⁴; расчётное EI = E·I·10⁻⁴ кН·м². Метод сил сохраняет прежнюю нормировку EI = E·I. Старые аналитические E с численными A/I читаются без изменения.".to_string()
         } else if model
             .rods
             .iter()
@@ -3289,11 +3366,7 @@ fn build_document_xml(
         let length = model.rod_length(rod)?;
         let temperature = rod.temperature.unwrap_or_default();
         let mut row = vec![
-            if rod.is_tie {
-                format!("{} (затяжка)", rod.id)
-            } else {
-                rod.id.clone()
-            },
+            rod.id.clone(),
             format!("{start}–{end}; x: {axis_start}→{axis_end}"),
             format_number(length),
         ];
@@ -4119,12 +4192,12 @@ fn styles_xml() -> &'static str {
 }
 
 fn render_scheme_png(model: &StructuralModel) -> Result<Vec<u8>, String> {
-    render_scheme_png_with_inactive_ties(model, &[])
+    render_scheme_png_with_inactive_members(model, &[])
 }
 
-fn render_scheme_png_with_inactive_ties(
+fn render_scheme_png_with_inactive_members(
     model: &StructuralModel,
-    inactive_ties: &[usize],
+    inactive_members: &[usize],
 ) -> Result<Vec<u8>, String> {
     let mut image = RgbImage::from_pixel(
         REPORT_IMAGE_WIDTH,
@@ -4178,28 +4251,26 @@ fn render_scheme_png_with_inactive_ties(
         let end_node = &model.nodes[rod.end_node];
         let a = map(start_node.position.x, start_node.position.y);
         let b = map(end_node.position.x, end_node.position.y);
-        if inactive_ties.contains(&rod_index) {
+        if inactive_members.contains(&rod_index) {
             let inactive_ink = Rgb([148, 155, 164]);
-            for segment in 0..18 {
-                if segment % 2 == 0 {
-                    let at = |t: f64| {
-                        (
-                            (f64::from(a.0) + f64::from(b.0 - a.0) * t).round() as i32,
-                            (f64::from(a.1) + f64::from(b.1 - a.1) * t).round() as i32,
-                        )
-                    };
-                    draw_line(
-                        &mut image,
-                        at(f64::from(segment) / 18.0),
-                        at(f64::from(segment + 1) / 18.0),
-                        inactive_ink,
-                        2,
-                    );
-                }
+            for segment in (0..18).step_by(2) {
+                let at = |t: f64| {
+                    (
+                        (f64::from(a.0) + f64::from(b.0 - a.0) * t).round() as i32,
+                        (f64::from(a.1) + f64::from(b.1 - a.1) * t).round() as i32,
+                    )
+                };
+                draw_line(
+                    &mut image,
+                    at(f64::from(segment) / 18.0),
+                    at(f64::from(segment + 1) / 18.0),
+                    inactive_ink,
+                    2,
+                );
             }
             draw_text_centered(
                 &mut image,
-                &format!("{} OFF", rod.id),
+                &format!("{}: разрез", rod.id),
                 ((a.0 + b.0) / 2, (a.1 + b.1) / 2 - 18),
                 2,
                 inactive_ink,
@@ -4943,7 +5014,7 @@ mod tests {
     }
 
     #[test]
-    fn force_method_report_marks_released_tie_and_opposite_unit_forces() {
+    fn force_method_report_marks_inextensible_cut_and_draws_removed_member() {
         let positions = [
             (0.0, 0.0),
             (0.0, 1.5),
@@ -4964,19 +5035,21 @@ mod tests {
             rods: [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (1, 4)]
                 .into_iter()
                 .enumerate()
-                .map(|(index, (start, end))| Rod::blank(format!("R{index}"), start, end))
+                .map(|(index, (a, b))| Rod::blank(format!("R{index}"), a, b))
                 .collect(),
             target_node: 2,
             ..Default::default()
         };
-        model.rods[5].is_tie = true;
+        model.rods[5].release_start_moment = true;
+        model.rods[5].release_end_moment = true;
+        model.rods.swap(2, 5);
         let mut input = FemProject::default();
         input.reconcile(&model);
         input.nodes[0].support = SupportKind::Pin;
         input.nodes[5].support = SupportKind::Roller;
         input.nodes[1].fx = -10.0;
         input.nodes[4].fx = 10.0;
-        for member in &mut input.members[..5] {
+        for member in &mut input.members {
             member.ea = 1000.0;
             member.ei = 100.0;
         }
@@ -4984,12 +5057,17 @@ mod tests {
             &model,
             &input,
             &ForceMethodRequest {
-                tie_releases: vec!["R5".into()],
+                member_cuts: vec!["R5".into()],
                 include_axial: true,
                 ..Default::default()
             },
         )
         .unwrap();
+        assert_ne!(
+            render_scheme_png(&result.primary_model).unwrap(),
+            render_scheme_png_with_inactive_members(&result.primary_model, &result.cut_members)
+                .unwrap()
+        );
         let bytes = build_force_method_word_report(&model, &input, &result).unwrap();
         assert_valid_docx_parts(&bytes);
         let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
@@ -4999,11 +5077,9 @@ mod tests {
             .unwrap()
             .read_to_string(&mut xml)
             .unwrap();
-        assert!(xml.contains("Затяжка R5 (D–E) снята"));
-        assert!(xml.contains("затяжка снята"));
-        assert!(xml.contains("R5: затяжка"));
-        assert!(xml.contains("<w:t xml:space=\"preserve\">-1</w:t>"));
-        assert!(xml.contains("<w:t xml:space=\"preserve\">1</w:t>"));
+        assert!(xml.contains("нулевое изменение расстояния"));
+        assert!(xml.contains("Стержень R5"));
+        assert!(xml.contains("Единичные силы для X1"));
     }
 
     #[test]
@@ -5081,7 +5157,7 @@ mod tests {
                 id: "AB".into(),
                 start_node: 0,
                 end_node: 1,
-                is_tie: false,
+                legacy_tie_on_load: false,
                 local_axis_inverted: false,
                 release_start_moment: false,
                 release_end_moment: false,

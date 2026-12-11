@@ -107,8 +107,8 @@ pub struct PropertyPreset {
     pub value: PropertyValue,
 }
 
-/// Набор материала и сечения. При аналитическом E общий множитель E₀
-/// остаётся неизвестным; A и I всегда задают геометрию численно.
+/// Набор материала и сечения. В полном аналитическом режиме E, A и I
+/// содержат коэффициенты при независимых общих базах E₀, A₀ и I₀.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StiffnessPreset {
     pub id: u32,
@@ -116,11 +116,16 @@ pub struct StiffnessPreset {
     pub e: PropertyValue,
     pub area: f64,
     pub inertia: f64,
+    #[serde(default)]
+    pub all_analytical: bool,
 }
 
 impl StiffnessPreset {
     pub fn validate(&self) -> Result<(), String> {
         self.e.validate()?;
+        if self.all_analytical && self.e.numeric {
+            return Err("для аналитического набора E задайте коэффициент при E₀".into());
+        }
         for (name, value) in [("A", self.area), ("I", self.inertia)] {
             if !value.is_finite() || value <= 0.0 {
                 return Err(format!("{name} должно быть положительным конечным числом"));
@@ -572,9 +577,10 @@ pub struct Rod {
     pub id: String,
     pub start_node: usize,
     pub end_node: usize,
-    /// Шарнирно присоединённая затяжка: передаёт только продольную силу.
-    #[serde(default)]
-    pub is_tie: bool,
+    /// Только чтение проектов старого формата; при загрузке превращается в два концевых шарнира.
+    #[serde(default, rename = "is_tie", skip_serializing)]
+    #[doc(hidden)]
+    pub legacy_tie_on_load: bool,
     /// Разворот местных X и Y на 180° относительно автоматического направления.
     #[serde(default)]
     pub local_axis_inverted: bool,
@@ -634,7 +640,7 @@ impl Rod {
             id,
             start_node,
             end_node,
-            is_tie: false,
+            legacy_tie_on_load: false,
             local_axis_inverted: false,
             release_start_moment: false,
             release_end_moment: false,
@@ -854,7 +860,7 @@ pub enum DisplacementDirection {
 impl StructuralModel {
     /// Узел, в котором хотя бы один конец рамного стержня не передаёт момент.
     pub fn is_internal_hinge_node(&self, node: usize) -> bool {
-        self.rods.iter().filter(|rod| !rod.is_tie).any(|rod| {
+        self.rods.iter().any(|rod| {
             (rod.start_node == node && rod.release_start_moment)
                 || (rod.end_node == node && rod.release_end_moment)
         })
@@ -863,7 +869,7 @@ impl StructuralModel {
     /// Есть ли у узла хотя бы один жёстко соединённый по повороту стержень.
     /// Шарнирно присоединённые стержни передают силы, но не узловой момент.
     pub fn has_rotational_connection(&self, node: usize) -> bool {
-        self.rods.iter().filter(|rod| !rod.is_tie).any(|rod| {
+        self.rods.iter().any(|rod| {
             (rod.start_node == node && !rod.release_start_moment)
                 || (rod.end_node == node && !rod.release_end_moment)
         })
@@ -871,20 +877,8 @@ impl StructuralModel {
 
     pub fn validate_hinges(&self) -> Result<(), String> {
         for (index, node) in self.nodes.iter().enumerate() {
-            let incident = self
-                .rods
-                .iter()
-                .filter(|rod| !rod.is_tie)
-                .filter(|rod| rod.start_node == index || rod.end_node == index)
-                .count();
             if !self.is_internal_hinge_node(index) {
                 continue;
-            }
-            if incident < 2 {
-                return Err(format!(
-                    "в точке {} внутренний шарнир требует не менее двух рамных стержней",
-                    node.id
-                ));
             }
             if !self.has_rotational_connection(index)
                 && self.supports.iter().any(|support| {
@@ -1079,18 +1073,6 @@ impl StructuralModel {
             }
             if rod.start_node == rod.end_node {
                 return Err(format!("стержень {} соединяет точку саму с собой", rod.id));
-            }
-            if rod.is_tie && (rod.release_start_moment || rod.release_end_moment) {
-                return Err(format!(
-                    "затяжка {} задаётся отдельным типом, без шарниров рамного стержня",
-                    rod.id
-                ));
-            }
-            if rod.is_tie && rod.temperature.is_some() {
-                return Err(format!(
-                    "затяжка {}: температурное воздействие пока не поддерживается",
-                    rod.id
-                ));
             }
             if self.rod_length(rod)? <= EPS {
                 return Err(format!("стержень {} имеет нулевую длину", rod.id));
@@ -1807,7 +1789,28 @@ pub fn calculate_displacement_components_with_rounding(
             {
                 return Err("Нельзя сложить аналитические вклады с разными базами E₀ и EI; задайте численное отношение".into());
             }
-            result.symbolic_base = if new_symbolic { "E₀" } else { "EI" };
+            let analytical_all_count = model
+                .rods
+                .iter()
+                .filter(|rod| {
+                    rod.stiffness_preset_id.is_some_and(|id| {
+                        model
+                            .stiffness_presets
+                            .iter()
+                            .any(|preset| preset.id == id && preset.all_analytical)
+                    })
+                })
+                .count();
+            if analytical_all_count > 0 && analytical_all_count != model.rods.len() {
+                return Err("Нельзя сложить аналитические E₀I₀ с другими базами EI".into());
+            }
+            result.symbolic_base = if analytical_all_count == model.rods.len() {
+                "E₀I₀"
+            } else if new_symbolic {
+                "E₀"
+            } else {
+                "EI"
+            };
             result.rigidity = Rigidity::Symbolic;
             result.numerator = 0.0;
             for (item, rod) in result.contributions.iter_mut().zip(&model.rods) {
@@ -2337,7 +2340,7 @@ mod tests {
                 id: "AB".into(),
                 start_node: 0,
                 end_node: 1,
-                is_tie: false,
+                legacy_tie_on_load: false,
                 local_axis_inverted: false,
                 release_start_moment: false,
                 release_end_moment: false,
@@ -2573,7 +2576,7 @@ mod tests {
                 id: "AB".into(),
                 start_node: 0,
                 end_node: 1,
-                is_tie: false,
+                legacy_tie_on_load: false,
                 local_axis_inverted: false,
                 release_start_moment: false,
                 release_end_moment: false,

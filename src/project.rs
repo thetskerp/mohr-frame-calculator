@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::view_state::CanvasViewState;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 13;
+pub const CURRENT_SCHEMA_VERSION: u32 = 15;
 const PROJECT_FORMAT_ID: &str = "mohr-frame-project";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,6 +40,19 @@ pub struct ProjectData {
 
 fn default_calculation_decimals() -> u8 {
     2
+}
+
+fn migrate_legacy_members(data: &mut ProjectData) -> Vec<String> {
+    let mut converted = Vec::new();
+    for rod in &mut data.model.rods {
+        if rod.legacy_tie_on_load {
+            rod.release_start_moment = true;
+            rod.release_end_moment = true;
+            rod.legacy_tie_on_load = false;
+            converted.push(rod.id.clone());
+        }
+    }
+    converted
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +86,7 @@ pub struct LoadedProject {
     pub path: PathBuf,
     pub migrated_from_legacy: bool,
     pub geometry_warning: Option<String>,
+    pub converted_members: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +122,7 @@ fn save_project_with_paths(paths: &ProjectPaths, data: &ProjectData) -> Result<P
         format: PROJECT_FORMAT_ID.into(),
         schema_version: CURRENT_SCHEMA_VERSION,
         created_with: env!("CARGO_PKG_VERSION").into(),
-        minimum_reader: "1.0.0-pre.1".into(),
+        minimum_reader: "1.0.0".into(),
         data: data.clone(),
     };
     let text = ron::ser::to_string_pretty(&file, ron::ser::PrettyConfig::default())
@@ -136,13 +150,15 @@ pub fn load_project_from_path(path: &Path) -> Result<LoadedProject, String> {
     project_paths_from_scheme(path)?;
     let text = fs::read_to_string(path)
         .map_err(|error| format!("не удалось открыть {}: {error}", path.display()))?;
-    let (data, migrated_from_legacy) = deserialize_project_text(&text)?;
+    let (data, migrated_from_legacy, converted_members) =
+        deserialize_project_text_with_migration(&text)?;
     let geometry_warning = data.model.validate().err();
     Ok(LoadedProject {
         data,
         path: path.to_path_buf(),
         migrated_from_legacy,
         geometry_warning,
+        converted_members,
     })
 }
 
@@ -209,7 +225,14 @@ fn save_word_report_with_paths(paths: &ProjectPaths, bytes: &[u8]) -> Result<Pat
     Ok(paths.report.clone())
 }
 
+#[cfg(test)]
 pub(crate) fn deserialize_project_text(text: &str) -> Result<(ProjectData, bool), String> {
+    deserialize_project_text_with_migration(text).map(|(data, migrated, _)| (data, migrated))
+}
+
+fn deserialize_project_text_with_migration(
+    text: &str,
+) -> Result<(ProjectData, bool, Vec<String>), String> {
     let probe: ProjectProbe =
         ron::from_str(text).map_err(|error| format!("файл проекта повреждён: {error}"))?;
     if probe.schema_version != 0 {
@@ -229,6 +252,7 @@ pub(crate) fn deserialize_project_text(text: &str) -> Result<(ProjectData, bool)
         }
         file.data.model.validate_for_loading()?;
         let mut data = file.data;
+        let converted = migrate_legacy_members(&mut data);
         if schema_version < 5 {
             data.model
                 .ensure_property_presets(data.rigidity, data.thermal_expansion);
@@ -236,7 +260,11 @@ pub(crate) fn deserialize_project_text(text: &str) -> Result<(ProjectData, bool)
         if schema_version < 9 {
             data.model.local_axis_mode = crate::LocalAxisMode::EndpointOrder;
         }
-        return Ok((data, schema_version < CURRENT_SCHEMA_VERSION));
+        return Ok((
+            data,
+            !converted.is_empty() || schema_version < CURRENT_SCHEMA_VERSION,
+            converted,
+        ));
     }
 
     if probe.format_version == 1 {
@@ -258,10 +286,11 @@ pub(crate) fn deserialize_project_text(text: &str) -> Result<(ProjectData, bool)
             calculation_decimals: 2,
             force_method_request: None,
         };
+        let converted = migrate_legacy_members(&mut data);
         data.model
             .ensure_property_presets(data.rigidity, data.thermal_expansion);
         data.model.local_axis_mode = crate::LocalAxisMode::EndpointOrder;
-        return Ok((data, true));
+        return Ok((data, true, converted));
     }
 
     Err("не удалось определить версию файла проекта".into())
@@ -428,7 +457,7 @@ mod tests {
                     id: "AB".into(),
                     start_node: 0,
                     end_node: 1,
-                    is_tie: false,
+                    legacy_tie_on_load: false,
                     local_axis_inverted: false,
                     release_start_moment: false,
                     release_end_moment: false,
@@ -471,6 +500,8 @@ mod tests {
     #[test]
     fn force_method_primary_choice_survives_project_roundtrip() {
         let mut data = sample_data();
+        data.model.rods[0].release_start_moment = true;
+        data.model.rods[0].release_end_moment = true;
         data.force_method_request = Some(ForceMethodRequest {
             support_releases: vec![SupportRelease {
                 node_id: "A".into(),
@@ -481,7 +512,7 @@ mod tests {
                 node_id: "B".into(),
                 separated_rods: vec!["AB".into()],
             }],
-            tie_releases: Vec::new(),
+            member_cuts: vec!["AB".into()],
             educational_rounding: true,
             check_symmetry: true,
             include_axial: false,
@@ -567,6 +598,7 @@ mod tests {
             e: crate::PropertyValue::from_number(12_000.0),
             area: 1600.0,
             inertia: 213333.33,
+            all_analytical: false,
         });
         data.model.rods[0].rigidity_preset_id = Some(7);
         data.model.rods[0].stiffness_preset_id = Some(9);
@@ -604,20 +636,80 @@ mod tests {
     }
 
     #[test]
-    fn current_format_preserves_ideal_tie_type() {
+    fn analytical_eai_coefficients_survive_roundtrip_and_old_schema_defaults_to_numeric_geometry() {
         let mut data = sample_data();
-        data.model.rods[0].is_tie = true;
+        data.model.stiffness_presets.push(crate::StiffnessPreset {
+            id: 9,
+            name: "Аналитический".into(),
+            e: crate::PropertyValue::default(),
+            area: 2.0,
+            inertia: 3.0,
+            all_analytical: true,
+        });
+        data.model.rods[0].stiffness_preset_id = Some(9);
         let file = ProjectFileV2 {
             format: PROJECT_FORMAT_ID.into(),
             schema_version: CURRENT_SCHEMA_VERSION,
             created_with: "test".into(),
-            minimum_reader: "0.9.5".into(),
+            minimum_reader: "1.0.0-pre.1".into(),
             data,
         };
         let text = ron::ser::to_string(&file).unwrap();
+        let (loaded, _) = deserialize_project_text(&text).unwrap();
+        assert!(loaded.model.stiffness_presets[0].all_analytical);
+        assert_eq!(loaded.model.stiffness_presets[0].area, 2.0);
+        let legacy = text
+            .replacen("schema_version:15", "schema_version:14", 1)
+            .replace("all_analytical:true", "");
+        let (loaded_legacy, _) = deserialize_project_text(&legacy).unwrap();
+        assert!(!loaded_legacy.model.stiffness_presets[0].all_analytical);
+    }
+
+    #[test]
+    fn legacy_tie_loads_as_double_hinged_member_and_is_not_resaved() {
+        let mut data = sample_data();
+        let saved_request = ForceMethodRequest {
+            support_releases: vec![SupportRelease {
+                node_id: "A".into(),
+                primary_support: SupportKind::Pin,
+                primary_normal_deg: 90.0,
+            }],
+            hinge_cuts: vec![HingeCut {
+                node_id: "B".into(),
+                separated_rods: vec!["AB".into()],
+            }],
+            ..Default::default()
+        };
+        data.force_method_request = Some(saved_request.clone());
+        let file = ProjectFileV2 {
+            format: PROJECT_FORMAT_ID.into(),
+            schema_version: 13,
+            created_with: "test".into(),
+            minimum_reader: "0.9.5".into(),
+            data,
+        };
+        let text = ron::ser::to_string(&file)
+            .unwrap()
+            .replacen(
+                "release_start_moment:false,",
+                "is_tie:true,release_start_moment:false,",
+                1,
+            )
+            .replacen(
+                "educational_rounding:",
+                "tie_releases:[\"AB\"],educational_rounding:",
+                1,
+            );
         let (restored, migrated) = deserialize_project_text(&text).unwrap();
-        assert!(!migrated);
-        assert!(restored.model.rods[0].is_tie);
+        assert!(migrated);
+        assert!(restored.model.rods[0].release_start_moment);
+        assert!(restored.model.rods[0].release_end_moment);
+        let mut expected_request = saved_request;
+        expected_request.member_cuts.push("AB".into());
+        assert_eq!(restored.force_method_request, Some(expected_request));
+        let resaved = ron::ser::to_string(&restored).unwrap();
+        assert!(!resaved.contains("is_tie"));
+        assert!(!resaved.contains("tie_releases"));
     }
 
     #[test]
@@ -634,7 +726,8 @@ mod tests {
             .replace("is_tie:false,", "");
         let (restored, migrated) = deserialize_project_text(&text).unwrap();
         assert!(migrated);
-        assert!(!restored.model.rods[0].is_tie);
+        assert!(!restored.model.rods[0].release_start_moment);
+        assert!(!restored.model.rods[0].release_end_moment);
     }
 
     #[test]

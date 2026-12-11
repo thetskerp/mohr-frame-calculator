@@ -30,16 +30,47 @@ pub struct HingeCut {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "ForceMethodRequestCompat")]
 pub struct ForceMethodRequest {
     pub support_releases: Vec<SupportRelease>,
     pub hinge_cuts: Vec<HingeCut>,
-    /// Затяжки, связь которых заменяется парой встречных осевых сил.
-    pub tie_releases: Vec<String>,
+    /// Стержни с шарнирами на обоих концах, заменяемые парой осевых сил.
+    pub member_cuts: Vec<String>,
     pub educational_rounding: bool,
     pub check_symmetry: bool,
     /// Include N·n/EA when all EA values are known numerically.
     pub include_axial: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ForceMethodRequestCompat {
+    support_releases: Vec<SupportRelease>,
+    hinge_cuts: Vec<HingeCut>,
+    member_cuts: Vec<String>,
+    #[serde(rename = "tie_releases")]
+    legacy_member_cuts: Vec<String>,
+    educational_rounding: bool,
+    check_symmetry: bool,
+    include_axial: bool,
+}
+
+impl From<ForceMethodRequestCompat> for ForceMethodRequest {
+    fn from(mut legacy: ForceMethodRequestCompat) -> Self {
+        for id in legacy.legacy_member_cuts {
+            if !legacy.member_cuts.contains(&id) {
+                legacy.member_cuts.push(id);
+            }
+        }
+        Self {
+            support_releases: legacy.support_releases,
+            hinge_cuts: legacy.hinge_cuts,
+            member_cuts: legacy.member_cuts,
+            educational_rounding: legacy.educational_rounding,
+            check_symmetry: legacy.check_symmetry,
+            include_axial: legacy.include_axial,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -56,8 +87,8 @@ pub struct ReleasedAction {
     pub applied: Vec<NodalAction>,
     /// External reaction recovered at a restraint removed from the primary.
     pub support_node: Option<usize>,
-    /// Затяжка, осевое усилие которой равно соответствующему неизвестному X.
-    pub tie_rod: Option<usize>,
+    /// Удалённый из основной системы стержень, N которого восстанавливается по X.
+    pub cut_rod: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,8 +123,7 @@ pub struct ForceMethodResult {
     pub primary_model: StructuralModel,
     pub primary_input: FemProject,
     pub actions: Vec<ReleasedAction>,
-    /// Индексы затяжек, удалённых из основной системы.
-    pub released_tie_rods: Vec<usize>,
+    pub cut_members: Vec<usize>,
     pub primary_actual: LoadCaseResult,
     pub unit_cases: Vec<LoadCaseResult>,
     /// Full-precision coefficients used to audit the solved system.
@@ -151,11 +181,10 @@ pub fn redundancy_count(model: &StructuralModel, input: &FemProject) -> Result<i
         .iter()
         .map(|node| support_rank(node.support) as isize)
         .sum::<isize>();
-    let frame_rods = model.rods.iter().filter(|rod| !rod.is_tie).count() as isize;
+    let frame_rods = model.rods.len() as isize;
     let releases = model
         .rods
         .iter()
-        .filter(|rod| !rod.is_tie)
         .map(|rod| rod.release_start_moment as isize + rod.release_end_moment as isize)
         .sum::<isize>();
     let free_rotations = (0..model.nodes.len())
@@ -164,8 +193,7 @@ pub fn redundancy_count(model: &StructuralModel, input: &FemProject) -> Result<i
         })
         .count();
     let effective_dof = 3 * model.nodes.len() - free_rotations;
-    let ties = model.rods.iter().filter(|rod| rod.is_tie).count() as isize;
-    Ok(supports + ties + 3 * frame_rods - effective_dof as isize - releases)
+    Ok(supports + 3 * frame_rods - effective_dof as isize - releases)
 }
 
 pub fn calculate(
@@ -176,14 +204,6 @@ pub fn calculate(
     model.validate()?;
     if !input.is_aligned(model) {
         return Err("Перед методом сил обновите модель МКЭ после изменения геометрии".into());
-    }
-    for tie in model.rods.iter().filter(|rod| rod.is_tie) {
-        if !request.tie_releases.contains(&tie.id) {
-            return Err(format!(
-                "Затяжка {} должна быть заменена парой сил в основной системе: включите её размыкание",
-                tie.id
-            ));
-        }
     }
     if model.rods.iter().any(|rod| {
         rod.temperature.is_some_and(|load| {
@@ -222,7 +242,7 @@ pub fn calculate(
         }
     }
     rank_probe
-        .solve(model)
+        .solve_for_force_method(model)
         .map_err(|error| format!("Исходная рама неустойчива или некорректна: {error}"))?;
     let mut primary_model = model.clone();
     let mut primary_input = input.clone();
@@ -263,7 +283,7 @@ pub fn calculate(
                     mz,
                 }],
                 support_node: Some(index),
-                tie_rod: None,
+                cut_rod: None,
             });
         }
         primary_input.nodes[index].support = release.primary_support;
@@ -396,60 +416,65 @@ pub fn calculate(
                     },
                 ],
                 support_node: None,
-                tie_rod: None,
+                cut_rod: None,
             });
         }
     }
-    let mut released_tie_rods = Vec::new();
-    for tie_id in &request.tie_releases {
+    let mut cut_members = Vec::new();
+    for rod_id in &request.member_cuts {
         let index = model
             .rods
             .iter()
-            .position(|rod| rod.id == *tie_id)
-            .ok_or_else(|| format!("Не найдена затяжка {tie_id}"))?;
-        if !model.rods[index].is_tie {
-            return Err(format!("Стержень {tie_id} не является затяжкой"));
+            .position(|rod| rod.id == *rod_id)
+            .ok_or_else(|| format!("Не найден стержень {rod_id} для разреза"))?;
+        if cut_members.contains(&index) {
+            return Err(format!("Стержень {rod_id} выбран для разреза повторно"));
         }
-        if released_tie_rods.contains(&index) {
-            return Err(format!("Затяжка {tie_id} выбрана для замены повторно"));
+        let rod = &model.rods[index];
+        if !(rod.release_start_moment && rod.release_end_moment) {
+            return Err(format!(
+                "Стержень {rod_id}: для замены парой осевых сил нужны шарниры на обоих концах"
+            ));
         }
-        released_tie_rods.push(index);
-        let tie = &primary_model.rods[index];
-        let a = primary_model.nodes[tie.start_node].position;
-        let b = primary_model.nodes[tie.end_node].position;
-        let length = (b.x - a.x).hypot(b.y - a.y);
-        let (fx, fy) = ((b.x - a.x) / length, (b.y - a.y) / length);
+        let member = &input.members[index];
+        if member.qx.abs() > 1e-12 || member.qy.abs() > 1e-12 || !member.point_loads.is_empty() {
+            return Err(format!("Стержень {rod_id}: перед разрезом уберите нагрузки с его длины; силы задайте в узлах"));
+        }
+        let cut = &primary_model.rods[index];
+        let start = primary_model.nodes[cut.start_node].position;
+        let end = primary_model.nodes[cut.end_node].position;
+        let length = (end.x - start.x).hypot(end.y - start.y);
+        let (fx, fy) = ((end.x - start.x) / length, (end.y - start.y) / length);
         actions.push(ReleasedAction {
-            label: format!("{tie_id}: затяжка"),
+            label: format!("{rod_id}: разрез стержня"),
             applied: vec![
                 NodalAction {
-                    node: tie.start_node,
+                    node: cut.start_node,
                     fx,
                     fy,
                     mz: 0.0,
                 },
                 NodalAction {
-                    node: tie.end_node,
+                    node: cut.end_node,
                     fx: -fx,
                     fy: -fy,
                     mz: 0.0,
                 },
             ],
             support_node: None,
-            tie_rod: Some(index),
+            cut_rod: Some(index),
         });
+        cut_members.push(index);
     }
-    // Number tie forces first. This makes the first redundant the force in
-    // the removed tie, followed by released support reactions and hinge cuts.
-    actions.rotate_right(released_tie_rods.len());
+    // As in pre-1.0.0, number removed axial members before support releases.
+    actions.rotate_right(cut_members.len());
     if actions.len() as isize != redundancy {
         return Err(format!(
             "Выбрано {} заменяющих сил, а лишних связей {redundancy}. Измените основную систему",
             actions.len()
         ));
     }
-    let remaining =
-        redundancy_count(&primary_model, &primary_input)? - released_tie_rods.len() as isize;
+    let remaining = redundancy_count(&primary_model, &primary_input)? - cut_members.len() as isize;
     if remaining != 0 {
         return Err(format!(
             "Основная система не является статически определимой: число лишних связей {remaining}"
@@ -457,10 +482,10 @@ pub fn calculate(
     }
     // The rank test is performed by the FEM solve, not inferred from the count.
     let solve_primary = |case: &FemProject| {
-        if !released_tie_rods.is_empty() {
-            case.solve_primary_without_ties(&primary_model, &released_tie_rods)
+        if !cut_members.is_empty() {
+            case.solve_primary_without_members(&primary_model, &cut_members)
         } else if request.hinge_cuts.is_empty() {
-            case.solve(&primary_model)
+            case.solve_for_force_method(&primary_model)
         } else {
             case.solve_primary_temporary(&primary_model)
         }
@@ -493,22 +518,42 @@ pub fn calculate(
     let symmetry = request
         .check_symmetry
         .then(|| check_symmetry(model, input, request.include_axial));
-    let stiffness = stiffnesses(model, input, request.include_axial)?;
+    let stiffness = stiffnesses(model, input, request.include_axial, &cut_members)?;
     let numeric_ei = model
         .rods
         .iter()
         .enumerate()
-        .filter(|(_, rod)| !rod.is_tie)
+        .filter(|(index, _)| !cut_members.contains(index))
         .all(|(index, _)| effective_ei(model, input, index).is_ok_and(|(_, numeric)| numeric));
-    let shared_symbolic_e = model.rods.iter().filter(|rod| !rod.is_tie).all(|rod| {
-        rod.stiffness_preset_id.is_some_and(|id| {
-            model
-                .stiffness_presets
-                .iter()
-                .any(|preset| preset.id == id && !preset.e.numeric)
-        })
-    });
-    let flexibility_scale = if request.educational_rounding && (numeric_ei || shared_symbolic_e) {
+    let shared_symbolic_e = model
+        .rods
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !cut_members.contains(index))
+        .all(|(_, rod)| {
+            rod.stiffness_preset_id.is_some_and(|id| {
+                model
+                    .stiffness_presets
+                    .iter()
+                    .any(|preset| preset.id == id && !preset.e.numeric)
+            })
+        });
+    let full_analytical = model
+        .rods
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !cut_members.contains(index))
+        .all(|(_, rod)| {
+            rod.stiffness_preset_id.is_some_and(|id| {
+                model
+                    .stiffness_presets
+                    .iter()
+                    .any(|preset| preset.id == id && preset.all_analytical)
+            })
+        });
+    let flexibility_scale = if request.educational_rounding
+        && (numeric_ei || (shared_symbolic_e && !full_analytical))
+    {
         stiffness
             .iter()
             .flatten()
@@ -610,18 +655,9 @@ pub fn calculate(
         }
     }
     let redundants = solve_canonical(&matrix, &free_terms, request.educational_rounding)?;
-    for (action, redundant) in actions.iter().zip(&redundants) {
-        if action.tie_rod.is_some() && *redundant < -1e-8 {
-            return Err(format!(
-                "{}: получено сжатие X = {}. Затяжка выключается; метод сил для этого загружения пока не поддерживается, используйте МКЭ с автоматическим выключением затяжки",
-                action.label,
-                crate::format_number(*redundant)
-            ));
-        }
-    }
     let mut final_case = combine_cases(&primary_actual, &unit_cases, &redundants)?;
     for (action, redundant) in actions.iter().zip(&redundants) {
-        if let Some(rod) = action.tie_rod {
+        if let Some(rod) = action.cut_rod {
             final_case.members[rod].end_forces = [-redundant, 0.0, 0.0, *redundant, 0.0, 0.0];
         }
         if let Some(node) = action.support_node {
@@ -662,7 +698,7 @@ pub fn calculate(
         primary_model,
         primary_input,
         actions,
-        released_tie_rods,
+        cut_members,
         primary_actual,
         unit_cases,
         raw_matrix,
@@ -806,34 +842,64 @@ fn stiffnesses(
     model: &StructuralModel,
     input: &FemProject,
     include_axial: bool,
+    cut_members: &[usize],
 ) -> Result<Vec<MemberStiffness>, String> {
     let values = model
         .rods
         .iter()
         .zip(&input.members)
         .enumerate()
-        .map(|(index, (rod, _))| {
-            if rod.is_tie {
-                return Ok(None);
+        .map(|(index, _)| {
+            if cut_members.contains(&index) {
+                Ok(None)
+            } else {
+                effective_ei(model, input, index).map(Some)
             }
-            effective_ei(model, input, index).map(Some)
         })
         .collect::<Result<Vec<_>, String>>()?;
     let all_numeric_ei = values.iter().flatten().all(|(_, numeric)| *numeric);
     let all_symbolic_ei = values.iter().flatten().all(|(_, numeric)| !*numeric);
-    let all_new_symbolic = model.rods.iter().filter(|rod| !rod.is_tie).all(|rod| {
-        rod.stiffness_preset_id.is_some_and(|id| {
-            model
-                .stiffness_presets
-                .iter()
-                .any(|preset| preset.id == id && !preset.e.numeric)
-        })
-    });
+    let all_new_symbolic = model
+        .rods
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !cut_members.contains(index))
+        .all(|(_, rod)| {
+            rod.stiffness_preset_id.is_some_and(|id| {
+                model
+                    .stiffness_presets
+                    .iter()
+                    .any(|preset| preset.id == id && !preset.e.numeric)
+            })
+        });
     let all_legacy_symbolic = model
         .rods
         .iter()
-        .filter(|rod| !rod.is_tie)
-        .all(|rod| rod.stiffness_preset_id.is_none());
+        .enumerate()
+        .filter(|(index, _)| !cut_members.contains(index))
+        .all(|(_, rod)| rod.stiffness_preset_id.is_none());
+    let analytical_all_count = model
+        .rods
+        .iter()
+        .enumerate()
+        .filter(|(index, rod)| {
+            !cut_members.contains(index)
+                && rod.stiffness_preset_id.is_some_and(|id| {
+                    model
+                        .stiffness_presets
+                        .iter()
+                        .any(|preset| preset.id == id && preset.all_analytical)
+                })
+        })
+        .count();
+    if analytical_all_count > 0 {
+        if analytical_all_count != values.iter().flatten().count() {
+            return Err("Нельзя смешивать аналитические E₀A₀I₀ с другими базами жёсткости".into());
+        }
+        if include_axial {
+            return Err("Осевой вклад N·n/EA требует известного отношения A₀/I₀; отключите осевой вклад или задайте E, A и I численно".into());
+        }
+    }
     if !all_numeric_ei && !all_symbolic_ei {
         return Err(
             "Для метода сил задайте EI всех стержней численно либо все EI как общий символ".into(),
@@ -1023,20 +1089,8 @@ fn check_symmetry(
         })
     };
     let close = |a: f64, b: f64| (a - b).abs() <= 1e-8 * a.abs().max(b.abs()).max(1.0);
-    let ei_at = |index: usize| {
-        if model.rods[index].is_tie {
-            Some((1.0, true))
-        } else {
-            effective_ei(model, input, index).ok()
-        }
-    };
-    let ea_at = |index: usize| {
-        if model.rods[index].is_tie {
-            Some((1.0, true))
-        } else {
-            effective_ea(model, input, index).ok()
-        }
-    };
+    let ei_at = |index: usize| effective_ei(model, input, index).ok();
+    let ea_at = |index: usize| effective_ea(model, input, index).ok();
     let structure = model.nodes.iter().enumerate().all(|(index, _)| {
         let Some(mirror) = mirrored_node(index) else {
             return false;
@@ -1061,7 +1115,6 @@ fn check_symmetry(
             let same = candidate.start_node == a && candidate.end_node == b;
             let flipped = candidate.start_node == b && candidate.end_node == a;
             (same || flipped)
-                && rod.is_tie == candidate.is_tie
                 && ei_at(index)
                     .zip(ei_at(other))
                     .is_some_and(|((a, a_numeric), (b, b_numeric))| {
@@ -1189,6 +1242,7 @@ mod tests {
             e: PropertyValue::from_number(12_000.0),
             area: 1600.0,
             inertia: 213333.33,
+            all_analytical: false,
         });
         for rod in &mut model.rods {
             rod.stiffness_preset_id = Some(1);
@@ -1210,7 +1264,160 @@ mod tests {
     }
 
     #[test]
-    fn released_tie_is_equal_opposite_pair_and_matches_direct_fem() {
+    fn full_analytical_eai_keeps_bending_method_and_rejects_unknown_axial_ratio() {
+        let (mut model, fem) = beam();
+        model.stiffness_presets.push(StiffnessPreset {
+            id: 1,
+            name: "EAI".into(),
+            e: PropertyValue::from_number(12_000.0),
+            area: 1600.0,
+            inertia: 213333.33,
+            all_analytical: false,
+        });
+        for rod in &mut model.rods {
+            rod.stiffness_preset_id = Some(1);
+        }
+        let mut request = ForceMethodRequest {
+            support_releases: vec![SupportRelease {
+                node_id: "C".into(),
+                primary_support: SupportKind::Free,
+                primary_normal_deg: 90.0,
+            }],
+            ..Default::default()
+        };
+        let numeric = calculate(&model, &fem, &request).unwrap();
+        model.stiffness_presets[0].e = PropertyValue::default();
+        model.stiffness_presets[0].area = 2.0;
+        model.stiffness_presets[0].inertia = 3.0;
+        model.stiffness_presets[0].all_analytical = true;
+        let analytical = calculate(&model, &fem, &request).unwrap();
+        assert!((numeric.redundants[0] - analytical.redundants[0]).abs() < 1e-8);
+        request.include_axial = true;
+        assert!(calculate(&model, &fem, &request)
+            .unwrap_err()
+            .contains("отношения A₀/I₀"));
+    }
+
+    #[test]
+    fn analytical_eai_reproduces_pre1_canonical_system_with_member_cut() {
+        let positions = [
+            (0.0, 0.0),
+            (6.0, 0.0),
+            (12.0, 0.0),
+            (0.0, 3.0),
+            (0.0, 9.0),
+            (6.0, 9.0),
+            (6.0, 3.0),
+        ];
+        let mut model = StructuralModel {
+            nodes: positions
+                .into_iter()
+                .zip(["A", "B", "C", "D", "E", "F", "G"])
+                .map(|((x, y), id)| Node {
+                    id: id.into(),
+                    position: Point { x, y },
+                })
+                .collect(),
+            rods: [
+                ("AD", 0, 3),
+                ("DE", 3, 4),
+                ("EF", 4, 5),
+                ("FG", 5, 6),
+                ("GB", 6, 1),
+                ("BC", 1, 2),
+                ("DG", 3, 6),
+            ]
+            .into_iter()
+            .map(|(id, start, end)| Rod::blank(id.into(), start, end))
+            .collect(),
+            target_node: 0,
+            ..Default::default()
+        };
+        model.rods[6].release_start_moment = true;
+        model.rods[6].release_end_moment = true;
+        model.rigidity_presets = [2.0, 3.0]
+            .into_iter()
+            .enumerate()
+            .map(|(index, factor)| PropertyPreset {
+                id: index as u32 + 2,
+                name: format!("{factor} EI"),
+                value: PropertyValue {
+                    symbolic_factor: factor,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        model.stiffness_presets = [3.0, 2.0]
+            .into_iter()
+            .enumerate()
+            .map(|(index, inertia)| StiffnessPreset {
+                id: index as u32 + 1,
+                name: format!("{inertia} E₀I₀"),
+                e: PropertyValue::default(),
+                area: 1.0,
+                inertia,
+                all_analytical: true,
+            })
+            .collect();
+        for (index, rod) in model.rods.iter_mut().enumerate() {
+            let horizontal = [2, 5, 6].contains(&index);
+            rod.stiffness_preset_id = Some(if horizontal { 2 } else { 1 });
+            if index != 6 {
+                rod.rigidity_preset_id = Some(if horizontal { 2 } else { 3 });
+            }
+        }
+        let mut fem = FemProject::default();
+        fem.reconcile(&model);
+        fem.nodes[0].support = SupportKind::Pin;
+        fem.nodes[1].support = SupportKind::Roller;
+        fem.nodes[2].support = SupportKind::Roller;
+        fem.nodes[3].fx = 9.0;
+        fem.nodes[5].mz = 12.0;
+        fem.members[5].qy = -2.0;
+        let request = ForceMethodRequest {
+            support_releases: vec![SupportRelease {
+                node_id: "C".into(),
+                primary_support: SupportKind::Free,
+                primary_normal_deg: 90.0,
+            }],
+            member_cuts: vec!["DG".into()],
+            educational_rounding: true,
+            ..Default::default()
+        };
+        let analytical = calculate(&model, &fem, &request).unwrap();
+        assert_eq!(analytical.actions[0].cut_rod, Some(6));
+        assert_eq!(analytical.flexibility_scale, 1.0);
+        assert_eq!(analytical.equations[0].coefficients, vec![156.0, -90.0]);
+        assert_eq!(analytical.equations[1].coefficients, vec![-90.0, 180.0]);
+        assert_eq!(
+            analytical
+                .equations
+                .iter()
+                .map(|eq| eq.free_term)
+                .collect::<Vec<_>>(),
+            vec![27.0, -873.0]
+        );
+        assert_eq!(analytical.redundants, vec![3.7, 6.71]);
+        for rod in &mut model.rods {
+            rod.stiffness_preset_id = None;
+        }
+        let legacy = calculate(&model, &fem, &request).unwrap();
+        assert_eq!(
+            legacy
+                .equations
+                .iter()
+                .map(|eq| eq.coefficients.clone())
+                .collect::<Vec<_>>(),
+            analytical
+                .equations
+                .iter()
+                .map(|eq| eq.coefficients.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(legacy.redundants, analytical.redundants);
+    }
+
+    fn cut_member_fixture() -> (StructuralModel, FemProject) {
         let positions = [
             (0.0, 0.0),
             (0.0, 1.5),
@@ -1236,7 +1443,8 @@ mod tests {
             target_node: 2,
             ..Default::default()
         };
-        model.rods[5].is_tie = true;
+        model.rods[5].release_start_moment = true;
+        model.rods[5].release_end_moment = true;
         let mut input = FemProject::default();
         input.reconcile(&model);
         input.nodes[0].support = SupportKind::Pin;
@@ -1245,65 +1453,90 @@ mod tests {
             member.ea = 1000.0;
             member.ei = 100.0;
         }
+        // Разрезанный стержень не участвует в интегралах метода сил.
+        input.members[5].ea = 0.0;
+        input.members[5].ei = 0.0;
+        (model, input)
+    }
+
+    #[test]
+    fn cut_double_hinged_member_accepts_both_axial_signs_without_ea() {
+        let (model, mut input) = cut_member_fixture();
+        let request = ForceMethodRequest {
+            member_cuts: vec!["R5".into()],
+            include_axial: true,
+            ..Default::default()
+        };
+        for sign in [-1.0, 1.0] {
+            input.nodes[1].fx = -10.0 * sign;
+            input.nodes[4].fx = 10.0 * sign;
+            let result = calculate(&model, &input, &request).unwrap();
+            assert_eq!(result.cut_members, vec![5]);
+            assert_eq!(result.actions[0].cut_rod, Some(5));
+            let pair = &result.actions[0].applied;
+            assert_eq!(pair.len(), 2);
+            assert!((pair[0].fx + pair[1].fx).abs() < 1e-12);
+            assert!((pair[0].fy + pair[1].fy).abs() < 1e-12);
+            assert!(result.redundants[0] * sign > 0.0);
+            assert!((result.final_case.members[5].at(2.0).n - result.redundants[0]).abs() < 1e-10);
+            assert!(result.primary_actual.members[5].at(2.0).n.abs() < 1e-12);
+            assert!(result.terms[0][0].iter().all(|term| term.rod_id != "R5"));
+            assert!(result.max_compatibility_residual() < 1e-8);
+            assert!(result.checks.force_balance_x.abs() < 1e-8);
+            assert!(result.checks.force_balance_y.abs() < 1e-8);
+            assert!(result.checks.moment_balance.abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn reversing_cut_member_endpoints_keeps_physical_pair_and_n() {
+        let (mut model, mut input) = cut_member_fixture();
         input.nodes[1].fx = -10.0;
         input.nodes[4].fx = 10.0;
-        assert_eq!(redundancy_count(&model, &input).unwrap(), 1);
-        assert!(calculate(&model, &input, &ForceMethodRequest::default())
+        let request = ForceMethodRequest {
+            member_cuts: vec!["R5".into()],
+            include_axial: true,
+            ..Default::default()
+        };
+        let original = calculate(&model, &input, &request).unwrap();
+        model.rods[5].start_node = 4;
+        model.rods[5].end_node = 1;
+        input.reconcile(&model);
+        let reversed = calculate(&model, &input, &request).unwrap();
+        assert!((original.redundants[0] - reversed.redundants[0]).abs() < 1e-9);
+        assert!(
+            (original.final_case.members[5].at(2.0).n - reversed.final_case.members[5].at(2.0).n)
+                .abs()
+                < 1e-9
+        );
+        let first = &original.actions[0].applied;
+        let second = &reversed.actions[0].applied;
+        assert_eq!(first[0].node, second[1].node);
+        assert!((first[0].fx - second[1].fx).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cut_rejects_loaded_unhinged_and_duplicate_members() {
+        let (mut model, mut input) = cut_member_fixture();
+        let request = |ids: Vec<String>| ForceMethodRequest {
+            member_cuts: ids,
+            ..Default::default()
+        };
+        model.rods[5].release_end_moment = false;
+        assert!(calculate(&model, &input, &request(vec!["R5".into()]))
             .unwrap_err()
-            .contains("размыкание"));
-        let reference = input.solve(&model).unwrap().actual;
-        let result = calculate(
-            &model,
-            &input,
-            &ForceMethodRequest {
-                tie_releases: vec!["R5".into()],
-                include_axial: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(result.released_tie_rods, vec![5]);
-        assert_eq!(result.actions.len(), 1);
-        let pair = &result.actions[0].applied;
-        assert_eq!(pair.len(), 2);
-        assert!((pair[0].fx + pair[1].fx).abs() < 1e-12);
-        assert!((pair[0].fy + pair[1].fy).abs() < 1e-12);
-        assert!(result.redundants[0] > 0.0);
-        matches_direct_fem(&result, &reference, model.nodes.len());
-
-        let mut two_redundants = input.clone();
-        two_redundants.nodes[3].support = SupportKind::Roller;
-        let both = calculate(
-            &model,
-            &two_redundants,
-            &ForceMethodRequest {
-                support_releases: vec![SupportRelease {
-                    node_id: "C".into(),
-                    primary_support: SupportKind::Free,
-                    primary_normal_deg: 90.0,
-                }],
-                tie_releases: vec!["R5".into()],
-                include_axial: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(both.actions[0].tie_rod, Some(5));
-        assert_eq!(both.actions[1].support_node, Some(3));
-
-        input.nodes[1].fx = 10.0;
-        input.nodes[4].fx = -10.0;
-        let error = calculate(
-            &model,
-            &input,
-            &ForceMethodRequest {
-                tie_releases: vec!["R5".into()],
-                include_axial: true,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(error.contains("сжатие"), "{error}");
+            .contains("шарниры"));
+        model.rods[5].release_end_moment = true;
+        input.members[5].qy = -1.0;
+        assert!(calculate(&model, &input, &request(vec!["R5".into()]))
+            .unwrap_err()
+            .contains("нагрузки"));
+        input.members[5].qy = 0.0;
+        assert!(
+            calculate(&model, &input, &request(vec!["R5".into(), "R5".into()]))
+                .unwrap_err()
+                .contains("повторно")
+        );
     }
 
     fn matches_direct_fem(

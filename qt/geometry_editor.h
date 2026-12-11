@@ -26,12 +26,10 @@ private:
   void updateRodSelectors();
   void updateLoadSelectors();
   void updateGeneratedName(int row);
-  void updateRodType(int row);
   void refreshPreview();
   QString pointName(int row) const;
   QString generatedRodName(int row) const;
   QComboBox *endpoint(int row, int column) const;
-  QComboBox *rodType(int row) const;
 
   mohr::Document &document_;
   QTableWidget *points_ = nullptr;

@@ -189,12 +189,9 @@ void FrameView::setHingeNodes(const QVector<bool> &hinges) {
   hingeNodes_ = hinges;
   if (!batching_) redraw();
 }
-void FrameView::setTieRods(const QVector<bool> &ties) {
-  tieRods_ = ties;
-  if (!batching_) redraw();
-}
-void FrameView::setInactiveTieRods(const QVector<bool> &ties) {
-  inactiveTieRods_ = ties;
+void FrameView::setCutRods(const QVector<bool> &cuts, bool showUnitForces) {
+  cutRods_ = cuts;
+  showCutUnitForces_ = showUnitForces;
   if (!batching_) redraw();
 }
 void FrameView::setDiagram(const QVector<mohr::CurvePointDto> &points, const QString &title,
@@ -425,27 +422,22 @@ void FrameView::redraw() {
     const auto [a, b] = rods_[i];
     if (a < 0 || b < 0 || a >= nodes_.size() || b >= nodes_.size()) continue;
     const QPointF start = screenPoint(a), end = screenPoint(b);
-    const bool tie = i < tieRods_.size() && tieRods_[i];
-    const bool inactiveTie = tie && i < inactiveTieRods_.size() && inactiveTieRods_[i];
-    QPen pen = inactiveTie ? QPen(colors_.dimensions, 1.7, Qt::DashLine)
-                           : tie ? QPen(colors_.secondary, 2.0, Qt::DashLine) : memberPen;
+    const bool cut = i < cutRods_.size() && cutRods_[i];
+    QPen pen = cut ? QPen(colors_.dimensions, 1.7, Qt::DashLine) : memberPen;
     pen.setCosmetic(true);
     auto *item = scene_.addLine(QLineF(start, end), pen);
     item->setFlag(QGraphicsItem::ItemIsSelectable);
     item->setData(0, true); item->setData(1, i);
     item->setZValue(3);
-    if (tie && !inactiveTie) {
-      const QPointF u = normalized(end-start);
-      for (const QPointF &joint : {start+u*10, end-u*10}) {
-        auto *ring = scene_.addEllipse(joint.x()-5, joint.y()-5, 10, 10,
-          QPen(colors_.secondary, 1.8), QBrush(colors_.canvas));
-        ring->setZValue(8);
-      }
-    }
-    if ((!diagramOnly_ || inactiveTie) && !showLocalAxes_)
+    if (!diagramOnly_ && !showLocalAxes_)
       addLabel((start + end) / 2,
-        rodNames_.value(i) + (inactiveTie ? tr(" (снята)") : QString()),
-        inactiveTie ? colors_.dimensions : colors_.secondary, QPointF(5, -27));
+        rodNames_.value(i) + (cut ? tr(" (разрезан)") : QString()),
+        cut ? colors_.dimensions : colors_.secondary, QPointF(5, -27));
+    if (cut && showCutUnitForces_ && !diagramOnly_) {
+      const QPointF axis = normalized(end - start);
+      addArrow(start - axis * 42, start - axis * 8, colors_.loads, "1");
+      addArrow(end + axis * 42, end + axis * 8, colors_.loads, "1");
+    }
     if (showDimensions_) {
       const QPointF unit = normalized(end-start);
       QPointF normal(-unit.y(), unit.x());
