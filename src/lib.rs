@@ -1505,6 +1505,68 @@ pub enum IntegrationMethod {
     SimpsonThreePoint,
 }
 
+/// Результат самостоятельного перемножения двух эпюр на одном стержне.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiagramProduct {
+    pub method: IntegrationMethod,
+    pub first_values: [f64; 3],
+    pub second_values: [f64; 3],
+    pub integral: f64,
+}
+
+/// Перемножает две заданные эпюры без деления на жёсткость.
+/// Для двух парабол применяется та же трёхточечная формула Симпсона,
+/// что и в существующем учебном расчёте.
+pub fn multiply_diagrams(
+    length: f64,
+    first: &Diagram,
+    second: &Diagram,
+) -> Result<DiagramProduct, String> {
+    if !length.is_finite() || length <= 0.0 {
+        return Err("длина стержня должна быть положительным конечным числом".into());
+    }
+    first.validate()?;
+    second.validate()?;
+    let first_values = [
+        first.left_value(),
+        first.midpoint_value(length),
+        first.right_value(),
+    ];
+    let second_values = [
+        second.left_value(),
+        second.midpoint_value(length),
+        second.right_value(),
+    ];
+    let [a0, am, a1] = first_values;
+    let [b0, bm, b1] = second_values;
+    let (integral, method) =
+        if first.kind == DiagramKind::Parabolic || second.kind == DiagramKind::Parabolic {
+            (
+                length / 6.0 * (a0 * b0 + 4.0 * am * bm + a1 * b1),
+                IntegrationMethod::SimpsonThreePoint,
+            )
+        } else {
+            (
+                length / 6.0 * (a0 * (2.0 * b0 + b1) + a1 * (b0 + 2.0 * b1)),
+                IntegrationMethod::TrapezoidalProduct,
+            )
+        };
+    if !first_values
+        .into_iter()
+        .chain(second_values)
+        .all(f64::is_finite)
+        || !integral.is_finite()
+    {
+        return Err("введённые параметры дают слишком большие ординаты или интеграл".into());
+    }
+    Ok(DiagramProduct {
+        method,
+        first_values,
+        second_values,
+        integral,
+    })
+}
+
 impl fmt::Display for IntegrationMethod {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -2196,6 +2258,31 @@ mod tests {
             result.contributions[0].method,
             IntegrationMethod::TrapezoidalProduct
         );
+    }
+
+    #[test]
+    fn standalone_product_uses_trapezoids_for_linear_diagrams() {
+        let result = multiply_diagrams(2.0, &linear(0.0, 2.0), &linear(0.0, 2.0)).unwrap();
+        assert_eq!(result.method, IntegrationMethod::TrapezoidalProduct);
+        assert_eq!(result.first_values, [0.0, 1.0, 2.0]);
+        assert!((result.integral - 8.0 / 3.0).abs() < EPS);
+    }
+
+    #[test]
+    fn standalone_product_uses_three_point_simpson_for_two_parabolas() {
+        let curve = parabolic(0.0, 0.0, 2.0, FiberSide::LowerOrRight);
+        let result = multiply_diagrams(4.0, &curve, &curve).unwrap();
+        assert_eq!(result.method, IntegrationMethod::SimpsonThreePoint);
+        assert_eq!(result.first_values, [0.0, 4.0, 0.0]);
+        assert!((result.integral - 128.0 / 3.0).abs() < EPS);
+    }
+
+    #[test]
+    fn standalone_product_preserves_sign_and_rejects_bad_length() {
+        let first = parabolic(0.0, 0.0, 2.0, FiberSide::UpperOrLeft);
+        let result = multiply_diagrams(4.0, &first, &linear(3.0, 3.0)).unwrap();
+        assert!((result.integral + 32.0).abs() < EPS);
+        assert!(multiply_diagrams(0.0, &first, &linear(1.0, 1.0)).is_err());
     }
 
     #[test]

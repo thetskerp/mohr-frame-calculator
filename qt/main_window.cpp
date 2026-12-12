@@ -1,6 +1,7 @@
 #include "main_window.h"
 #include "geometry_editor.h"
 #include "property_editor.h"
+#include "epure_product_dialog.h"
 #include "stiffness_editor.h"
 #include "theme.h"
 
@@ -185,6 +186,11 @@ void MainWindow::setupUi() {
   auto *computeMenu = menuBar()->addMenu(tr("Расчёт"));
   addAction(computeMenu, tr("Рассчитать МКЭ"), [this] { solveFem(); });
   floorAction_ = addAction(computeMenu, tr("Построить поэтажную схему"), [this] { solveFloor(); });
+  auto *auxiliaryMenu = menuBar()->addMenu(tr("Вспомогательные расчёты"));
+  addAction(auxiliaryMenu, tr("Перемножение эпюр…"), [this] {
+    EpureProductDialog dialog(this);
+    dialog.exec();
+  });
   auto *viewMenu = menuBar()->addMenu(tr("Вид"));
   addAction(viewMenu, tr("Вписать схему"), [this] {
     for (auto *view : views_) view->resetView();

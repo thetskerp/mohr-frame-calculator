@@ -19,7 +19,7 @@ use crate::{
         self, ForceMethodRequest, ForceMethodResult, HingeCut, SectionCut, SupportRelease,
     },
     import::{import_csv_directory, import_xlsx, ImportedModel},
-    next_node_id,
+    multiply_diagrams, next_node_id,
     project::{
         load_project_from_path, save_fem_word_report_for_path,
         save_force_method_word_report_for_path, save_project_to_path, save_word_report_for_path,
@@ -27,9 +27,9 @@ use crate::{
     },
     round_for_calculation,
     view_state::CanvasViewState,
-    Diagram, DiagramKind, EffectsSelection, FiberSide, LocalAxisMode, Node, Ordinate, Point,
-    PropertyPreset, PropertyValue, Rigidity, Rod, StiffnessPreset, StructuralModel,
-    SupportDirection, SupportMotion, TemperatureLoad, ThermalExpansion,
+    Diagram, DiagramKind, EffectsSelection, FiberSide, IntegrationMethod, LocalAxisMode, Node,
+    Ordinate, Point, PropertyPreset, PropertyValue, Rigidity, Rod, StiffnessPreset,
+    StructuralModel, SupportDirection, SupportMotion, TemperatureLoad, ThermalExpansion,
 };
 
 #[cxx::bridge(namespace = "mohr")]
@@ -141,6 +141,24 @@ pub mod ffi {
         extremum: bool,
     }
 
+    struct EpureSampleDto {
+        t: f64,
+        first: f64,
+        second: f64,
+    }
+
+    struct EpureProductDto {
+        integral: f64,
+        method: u8,
+        first_left: f64,
+        first_middle: f64,
+        first_right: f64,
+        second_left: f64,
+        second_middle: f64,
+        second_right: f64,
+        samples: Vec<EpureSampleDto>,
+    }
+
     struct MotionDto {
         node: u32,
         direction: u8,
@@ -233,6 +251,11 @@ pub mod ffi {
 
     extern "Rust" {
         type Document;
+        fn multiply_epure_pair(
+            length: f64,
+            first: &DiagramDto,
+            second: &DiagramDto,
+        ) -> Result<EpureProductDto>;
         type ImportDraft;
 
         fn new_document() -> Box<Document>;
@@ -475,6 +498,71 @@ pub mod ffi {
         fn import_draft_rods(draft: &ImportDraft) -> Vec<RodDto>;
         fn document_apply_import(document: &mut Document, draft: Box<ImportDraft>);
     }
+}
+
+fn multiply_epure_pair(
+    length: f64,
+    first: &ffi::DiagramDto,
+    second: &ffi::DiagramDto,
+) -> Result<ffi::EpureProductDto, String> {
+    fn diagram(input: &ffi::DiagramDto) -> Result<Diagram, String> {
+        let kind = match input.kind {
+            0 => DiagramKind::Constant,
+            1 => DiagramKind::Linear,
+            2 => DiagramKind::Parabolic,
+            _ => return Err("тип эпюры неизвестен".into()),
+        };
+        if !input.q_signed.is_finite() {
+            return Err("q должен быть конечным числом".into());
+        }
+        let (q, q_fiber) = if kind == DiagramKind::Parabolic {
+            (
+                Some(input.q_signed.abs()),
+                Some(if input.q_signed < 0.0 {
+                    FiberSide::UpperOrLeft
+                } else {
+                    FiberSide::LowerOrRight
+                }),
+            )
+        } else {
+            (None, None)
+        };
+        Diagram::new(
+            kind,
+            Ordinate::from_signed(input.left)?,
+            Ordinate::from_signed(input.right)?,
+            q,
+            q_fiber,
+            false,
+        )
+    }
+    let first = diagram(first)?;
+    let second = diagram(second)?;
+    let product = multiply_diagrams(length, &first, &second)?;
+    let samples = (0..=80)
+        .map(|index| {
+            let t = index as f64 / 80.0;
+            ffi::EpureSampleDto {
+                t,
+                first: first.value_at(length, t),
+                second: second.value_at(length, t),
+            }
+        })
+        .collect();
+    Ok(ffi::EpureProductDto {
+        integral: product.integral,
+        method: match product.method {
+            IntegrationMethod::TrapezoidalProduct => 0,
+            IntegrationMethod::SimpsonThreePoint => 1,
+        },
+        first_left: product.first_values[0],
+        first_middle: product.first_values[1],
+        first_right: product.first_values[2],
+        second_left: product.second_values[0],
+        second_middle: product.second_values[1],
+        second_right: product.second_values[2],
+        samples,
+    })
 }
 
 pub struct Document {
@@ -3265,6 +3353,29 @@ fn document_apply_import(document: &mut Document, draft: Box<ImportDraft>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_epure_product_bridge_preserves_signed_q_and_samples() {
+        let parabola = ffi::DiagramDto {
+            kind: 2,
+            left: 0.0,
+            right: 0.0,
+            q_signed: -2.0,
+            extremum: false,
+        };
+        let constant = ffi::DiagramDto {
+            kind: 0,
+            left: 3.0,
+            right: 3.0,
+            q_signed: 0.0,
+            extremum: false,
+        };
+        let result = multiply_epure_pair(4.0, &parabola, &constant).unwrap();
+        assert_eq!(result.method, 1);
+        assert_eq!(result.samples.len(), 81);
+        assert_eq!(result.first_middle, -4.0);
+        assert!((result.integral + 32.0).abs() < 1e-10);
+    }
 
     #[test]
     fn full_section_cut_final_curve_uses_original_member_coordinates() {

@@ -54,6 +54,8 @@ add_executable(mohr-frame-qt
   qt/property_editor.h
   qt/stiffness_editor.cpp
   qt/stiffness_editor.h
+  qt/epure_product_dialog.cpp
+  qt/epure_product_dialog.h
   qt/frame_view.cpp
   qt/frame_view.h
   qt/floor_scheme_view.cpp
