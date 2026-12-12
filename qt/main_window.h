@@ -60,7 +60,8 @@ private:
   bool collectForceMethodChoices(
     rust::Vec<mohr::ForceSupportReleaseDto> &supports,
     rust::Vec<mohr::ForceHingeCutDto> &hinges,
-    rust::Vec<std::uint32_t> &memberCuts);
+    rust::Vec<std::uint32_t> &memberCuts,
+    rust::Vec<mohr::ForceSectionCutDto> &sectionCuts);
   void refreshForceMethodChoices();
   void refreshForceMethodViews();
   void showError(const QString &message);
@@ -88,6 +89,7 @@ private:
   QTableWidget *forceSupportTable_ = nullptr;
   QTableWidget *forceHingeTable_ = nullptr;
   QTableWidget *forceMemberCutTable_ = nullptr;
+  QTableWidget *forceSectionCutTable_ = nullptr;
   QCheckBox *forceEducational_ = nullptr;
   QCheckBox *forceSymmetry_ = nullptr;
   QCheckBox *forceAxial_ = nullptr;

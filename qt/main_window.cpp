@@ -492,7 +492,8 @@ void MainWindow::setupUi() {
     auto *primaryNote = new QLabel(tr("Замените лишние опорные связи и, при необходимости, разрежьте внутренний шарнир или стержень. "
                                    "Отделяемую ветвь задавайте названиями стержней через запятую. "
                                    "Совпадающие узлы разреза на схеме слегка разнесены только для наглядности. "
-                                   "Разрез двухшарнирного стержня предполагает нулевое продольное удлинение; результат может отличаться от МКЭ с конечной EA. "
+                                   "Осевой разрез двухшарнирного стержня предполагает нулевое продольное удлинение; результат может отличаться от МКЭ с конечной EA. "
+                                   "Полный разрез обычного стержня вводит две пары сил и пару моментов в выбранном сечении. "
                                    "Сейчас канонические уравнения учитывают механические нагрузки; "
                                    "при температуре или заданном смещении опоры расчёт сообщит об ограничении."));
     primaryNote->setWordWrap(true);
@@ -514,10 +515,17 @@ void MainWindow::setupUi() {
     forceMemberCutTable_ = new QTableWidget;
     forceMemberCutTable_->setColumnCount(3);
     forceMemberCutTable_->setHorizontalHeaderLabels({tr("Стержень"), tr("Концевые узлы"),
-      tr("Разрезать стержень")});
+      tr("Осевой разрез (два шарнира)")});
     forceMemberCutTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     forceMemberCutTable_->setMaximumHeight(140);
     primaryLayout->addWidget(forceMemberCutTable_);
+    forceSectionCutTable_ = new QTableWidget;
+    forceSectionCutTable_->setColumnCount(4);
+    forceSectionCutTable_->setHorizontalHeaderLabels({tr("Обычный стержень"), tr("Концевые узлы"),
+      tr("Полный разрез: X, Y, M"), tr("Положение ξ от начала")});
+    forceSectionCutTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    forceSectionCutTable_->setMaximumHeight(170);
+    primaryLayout->addWidget(forceSectionCutTable_);
     auto *cutControls = new QHBoxLayout;
     auto *addHingeCut = new QPushButton(tr("Добавить разрез выбранного шарнира"));
     auto *removeHingeCut = new QPushButton(tr("Убрать выбранный разрез"));
@@ -707,6 +715,7 @@ void MainWindow::refreshForceMethodChoices() {
   QHash<QString, double> previousNormals;
   QHash<QString, QStringList> previousCuts;
   QSet<QString> previousMemberCuts;
+  QHash<QString, double> previousSectionCuts;
   const bool restoring = forceChoiceRevision_ == std::numeric_limits<quint64>::max();
   for (int row = 0; row < forceSupportTable_->rowCount(); ++row) {
     const QString id = cell(forceSupportTable_, row, 0);
@@ -722,6 +731,12 @@ void MainWindow::refreshForceMethodChoices() {
   for (int row = 0; row < forceMemberCutTable_->rowCount(); ++row) {
     auto *cut = qobject_cast<QCheckBox *>(forceMemberCutTable_->cellWidget(row, 2));
     if (cut && cut->isChecked()) previousMemberCuts.insert(cell(forceMemberCutTable_, row, 0));
+  }
+  for (int row = 0; row < forceSectionCutTable_->rowCount(); ++row) {
+    auto *cut = qobject_cast<QCheckBox *>(forceSectionCutTable_->cellWidget(row, 2));
+    auto *position = qobject_cast<QDoubleSpinBox *>(forceSectionCutTable_->cellWidget(row, 3));
+    if (cut && cut->isChecked() && position)
+      previousSectionCuts.insert(cell(forceSectionCutTable_, row, 0), position->value());
   }
   const QStringList supportNames = {tr("Нет"), tr("Жёсткая заделка"),
     tr("Шарнирно неподвижная"), tr("Шарнирно подвижная"), tr("Скользящая заделка")};
@@ -751,10 +766,14 @@ void MainWindow::refreshForceMethodChoices() {
     }
     for (const auto index : mohr::document_force_method_saved_member_cuts(*document_))
       if (index < rods.size()) previousMemberCuts.insert(qs(rods[index].id));
+    for (const auto &saved : mohr::document_force_method_saved_section_cuts(*document_))
+      if (saved.rod_index < rods.size())
+        previousSectionCuts.insert(qs(rods[saved.rod_index].id), saved.position);
   }
   forceSupportTable_->setRowCount(0);
   forceHingeTable_->setRowCount(0);
   forceMemberCutTable_->setRowCount(0);
+  forceSectionCutTable_->setRowCount(0);
   QSet<std::uint32_t> rodsWithPointLoads;
   for (const auto &load : mohr::document_point_loads(*document_))
     rodsWithPointLoads.insert(load.rod);
@@ -777,6 +796,32 @@ void MainWindow::refreshForceMethodChoices() {
       cut->setToolTip(tr("Нужны шарниры на обоих концах и отсутствие нагрузок на стержне."));
     forceMemberCutTable_->setCellWidget(row, 2, cut);
     connect(cut, &QCheckBox::toggled, this, [this] {
+      forceMethodSolved_ = false; refreshForceMethodViews();
+    });
+    const int sectionRow = forceSectionCutTable_->rowCount();
+    forceSectionCutTable_->insertRow(sectionRow);
+    put(forceSectionCutTable_, sectionRow, 0, id);
+    put(forceSectionCutTable_, sectionRow, 1,
+      qs(nodes[rod.start].id) + QString::fromUtf8("–") + qs(nodes[rod.end].id));
+    for (int col : {0, 1})
+      forceSectionCutTable_->item(sectionRow, col)->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    const bool sectionEligible = !rod.hinge_start && !rod.hinge_end && !rod.has_temperature;
+    auto *sectionCut = new QCheckBox(tr("Разрезать"));
+    sectionCut->setEnabled(sectionEligible);
+    sectionCut->setChecked(sectionEligible && previousSectionCuts.contains(id));
+    if (!sectionEligible)
+      sectionCut->setToolTip(tr("Полный разрез доступен для стержня без шарниров на концах и температурной нагрузки."));
+    forceSectionCutTable_->setCellWidget(sectionRow, 2, sectionCut);
+    auto *position = number(previousSectionCuts.value(id, 0.5), 6);
+    position->setRange(0.000001, 0.999999);
+    position->setSingleStep(0.01);
+    position->setToolTip(tr("Доля длины от начального узла к конечному: 0 < ξ < 1"));
+    position->setEnabled(sectionEligible);
+    forceSectionCutTable_->setCellWidget(sectionRow, 3, position);
+    connect(sectionCut, &QCheckBox::toggled, this, [this] {
+      forceMethodSolved_ = false; refreshForceMethodViews();
+    });
+    connect(position, &QDoubleSpinBox::valueChanged, this, [this] {
       forceMethodSolved_ = false; refreshForceMethodViews();
     });
   }
@@ -1339,9 +1384,10 @@ bool MainWindow::saveProject(bool choosePath) {
     rust::Vec<mohr::ForceSupportReleaseDto> supports;
     rust::Vec<mohr::ForceHingeCutDto> hinges;
     rust::Vec<std::uint32_t> memberCuts;
-    if (!collectForceMethodChoices(supports, hinges, memberCuts)) return false;
+    rust::Vec<mohr::ForceSectionCutDto> sectionCuts;
+    if (!collectForceMethodChoices(supports, hinges, memberCuts, sectionCuts)) return false;
     mohr::document_set_force_method_request(*document_, std::move(supports),
-      std::move(hinges), std::move(memberCuts),
+      std::move(hinges), std::move(memberCuts), std::move(sectionCuts),
       forceEducational_->isChecked(), forceSymmetry_->isChecked(),
       forceAxial_->isChecked());
     const QString existing = qs(mohr::document_path(*document_));
@@ -1361,10 +1407,11 @@ void MainWindow::exportWord() {
   rust::Vec<mohr::ForceSupportReleaseDto> supports;
   rust::Vec<mohr::ForceHingeCutDto> hinges;
   rust::Vec<std::uint32_t> memberCuts;
-  if (!collectForceMethodChoices(supports, hinges, memberCuts)) return;
+  rust::Vec<mohr::ForceSectionCutDto> sectionCuts;
+  if (!collectForceMethodChoices(supports, hinges, memberCuts, sectionCuts)) return;
   try {
     mohr::document_set_force_method_request(*document_, std::move(supports),
-      std::move(hinges), std::move(memberCuts),
+      std::move(hinges), std::move(memberCuts), std::move(sectionCuts),
       forceEducational_->isChecked(), forceSymmetry_->isChecked(),
       forceAxial_->isChecked());
   } catch (const std::exception &error) { showError(QString::fromUtf8(error.what())); return; }
@@ -1381,6 +1428,8 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
 
   const auto nodes = mohr::document_force_method_nodes(*document_, -2);
   const auto rods = mohr::document_force_method_rods(*document_);
+  const auto originalNodes = mohr::document_nodes(*document_);
+  const auto originalRods = mohr::document_rods(*document_);
   QVector<QPointF> points;
   QStringList nodeNames;
   QVector<bool> hinges;
@@ -1429,7 +1478,32 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
   const auto units = mohr::document_force_method_units(*document_);
   for (std::uint8_t stage = 0; stage <= 2; ++stage) {
     const std::uint32_t count = stage == 1 ? static_cast<std::uint32_t>(units.size()) : 1;
-    preview.setCutRods(stage == 2 ? QVector<bool>(cuts.size(), false) : cuts);
+    if (stage == 2) {
+      QVector<QPointF> originalPoints;
+      QStringList originalNames, originalRodNames;
+      QVector<bool> originalHinges, originalLocalAxes;
+      QVector<QPair<int, int>> originalEdges;
+      for (const auto &node : originalNodes) {
+        originalPoints.append(QPointF(node.x, node.y));
+        originalNames << qs(node.id);
+        originalHinges.append(false);
+      }
+      for (const auto &rod : originalRods) {
+        originalEdges.append({static_cast<int>(rod.start), static_cast<int>(rod.end)});
+        originalRodNames << qs(rod.id);
+        originalLocalAxes.append(rod.local_axis_from_end);
+        if (rod.hinge_start && rod.start < static_cast<std::uint32_t>(originalHinges.size()))
+          originalHinges[rod.start] = true;
+        if (rod.hinge_end && rod.end < static_cast<std::uint32_t>(originalHinges.size()))
+          originalHinges[rod.end] = true;
+      }
+      preview.beginUpdate();
+      preview.setModel(originalPoints, originalNames, originalEdges, originalRodNames);
+      preview.setHingeNodes(originalHinges);
+      preview.setLocalAxisDirections(originalLocalAxes);
+      preview.endUpdate();
+    }
+    preview.setCutRods(stage == 2 ? QVector<bool>(originalRods.size(), false) : cuts);
     for (std::uint32_t unit = 0; unit < count; ++unit) {
       for (std::uint8_t field = 0; field < 3; ++field) {
         QVector<mohr::CurvePointDto> curve;
@@ -1455,7 +1529,7 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
 void MainWindow::updateTitle() {
   const QString path = qs(mohr::document_path(*document_));
   setWindowTitle((path.isEmpty() ? tr("Новая схема") : QFileInfo(path).fileName()) +
-                 " — Mohr Frame 1.0.0");
+                 " — Mohr Frame 1.0.1");
 }
 void MainWindow::restoreUiSettings() {
   QSettings s;
@@ -1974,7 +2048,8 @@ void MainWindow::solveFloor() {
 bool MainWindow::collectForceMethodChoices(
     rust::Vec<mohr::ForceSupportReleaseDto> &supports,
     rust::Vec<mohr::ForceHingeCutDto> &hinges,
-    rust::Vec<std::uint32_t> &memberCuts) {
+    rust::Vec<std::uint32_t> &memberCuts,
+    rust::Vec<mohr::ForceSectionCutDto> &sectionCuts) {
     const auto nodes = mohr::document_nodes(*document_);
     const auto rods = mohr::document_rods(*document_);
     QHash<QString, unsigned int> nodeIndices;
@@ -2022,6 +2097,24 @@ bool MainWindow::collectForceMethodChoices(
       }
       memberCuts.push_back(rodIndices.value(id));
     }
+    for (int row = 0; row < forceSectionCutTable_->rowCount(); ++row) {
+      auto *cut = qobject_cast<QCheckBox *>(forceSectionCutTable_->cellWidget(row, 2));
+      auto *position = qobject_cast<QDoubleSpinBox *>(forceSectionCutTable_->cellWidget(row, 3));
+      if (!cut || !cut->isChecked() || !position) continue;
+      const QString id = cell(forceSectionCutTable_, row, 0);
+      if (!rodIndices.contains(id)) {
+        showError(tr("Стержень %1 больше не найден в схеме").arg(id));
+        return false;
+      }
+      if (std::find(memberCuts.begin(), memberCuts.end(), rodIndices.value(id)) != memberCuts.end()) {
+        showError(tr("Для стержня %1 выберите только один вид разреза").arg(id));
+        return false;
+      }
+      mohr::ForceSectionCutDto section;
+      section.rod_index = rodIndices.value(id);
+      section.position = position->value();
+      sectionCuts.push_back(section);
+    }
     return true;
 }
 void MainWindow::solveForceMethod() {
@@ -2029,11 +2122,12 @@ void MainWindow::solveForceMethod() {
     rust::Vec<mohr::ForceSupportReleaseDto> supports;
     rust::Vec<mohr::ForceHingeCutDto> hinges;
     rust::Vec<std::uint32_t> memberCuts;
-    if (!collectForceMethodChoices(supports, hinges, memberCuts)) return;
+    rust::Vec<mohr::ForceSectionCutDto> sectionCuts;
+    if (!collectForceMethodChoices(supports, hinges, memberCuts, sectionCuts)) return;
     QElapsedTimer timer;
     timer.start();
     mohr::document_solve_force_method(*document_, std::move(supports), std::move(hinges),
-      std::move(memberCuts),
+      std::move(memberCuts), std::move(sectionCuts),
       forceEducational_->isChecked(), forceSymmetry_->isChecked(), forceAxial_->isChecked());
     forceMethodSolved_ = true;
     forceDegree_->setText(qs(mohr::document_force_method_degree(*document_)));
@@ -2122,8 +2216,9 @@ void MainWindow::refreshForceMethodViews() {
     QVector<mohr::RodDto> primaryRods;
     for (const auto &node : mohr::document_force_method_nodes(*document_, -2)) primaryNodes.append(node);
     for (const auto &rod : mohr::document_force_method_rods(*document_)) primaryRods.append(rod);
-    for (int index = 10; index < 14; ++index)
+    for (int index = 10; index < 13; ++index)
       setGeometry(views_[index], primaryNodes, primaryRods);
+    setGeometry(views_[13], schemeNodes, schemeRods);
     auto visualPrimaryNodes = primaryNodes;
     for (int index = 0; index < visualPrimaryNodes.size(); ++index) {
       int duplicate = 0;
@@ -2138,7 +2233,10 @@ void MainWindow::refreshForceMethodViews() {
     }
     setGeometry(views_[10], visualPrimaryNodes, primaryRods);
     views_[10]->setLoads(visualPrimaryNodes, primaryRods);
-    views_[10]->setPointLoads(pointLoads);
+    QVector<mohr::PointLoadDto> primaryPointLoads;
+    for (const auto &load : mohr::document_force_method_point_loads(*document_))
+      primaryPointLoads.append(load);
+    views_[10]->setPointLoads(primaryPointLoads);
     QVector<mohr::ReactionDto> primaryReactions;
     for (const auto &reaction : mohr::document_force_method_reactions(*document_, 0, 0))
       primaryReactions.append(reaction);
@@ -2202,9 +2300,60 @@ void MainWindow::refreshForceMethodViews() {
         }
       }
     }
+    auto previewPointLoads = pointLoads;
+    for (int row = 0; row < forceSectionCutTable_->rowCount(); ++row) {
+      auto *checked = qobject_cast<QCheckBox *>(forceSectionCutTable_->cellWidget(row, 2));
+      auto *position = qobject_cast<QDoubleSpinBox *>(forceSectionCutTable_->cellWidget(row, 3));
+      if (!checked || !checked->isChecked() || !position) continue;
+      const QString id = cell(forceSectionCutTable_, row, 0);
+      int rodIndex = -1;
+      for (int index = 0; index < previewRods.size(); ++index)
+        if (qs(previewRods[index].id) == id) { rodIndex = index; break; }
+      if (rodIndex < 0) continue;
+      const auto rod = previewRods[rodIndex];
+      if (rod.start >= static_cast<unsigned int>(previewNodes.size())
+          || rod.end >= static_cast<unsigned int>(previewNodes.size())) continue;
+      const auto &start = previewNodes[rod.start];
+      const auto &end = previewNodes[rod.end];
+      const double dx = end.x - start.x, dy = end.y - start.y;
+      const double length = std::hypot(dx, dy);
+      if (length <= 0.0) continue;
+      const double xi = position->value();
+      const double x = start.x + xi * dx, y = start.y + xi * dy;
+      const double gap = std::min(length * 0.02, 0.12);
+      auto left = start;
+      left.index = static_cast<std::uint32_t>(previewNodes.size());
+      left.id = utf8(id + QString::fromUtf8("·L"));
+      left.x = x - gap * dx / length;
+      left.y = y - gap * dy / length;
+      left.support = 0;
+      left.fx = left.fy = left.mz = 0;
+      previewNodes.append(left);
+      auto right = left;
+      right.index = static_cast<std::uint32_t>(previewNodes.size());
+      right.id = utf8(id + QString::fromUtf8("·R"));
+      right.x = x + gap * dx / length;
+      right.y = y + gap * dy / length;
+      previewNodes.append(right);
+      previewRods[rodIndex].end = left.index;
+      previewRods[rodIndex].id = utf8(id + QString::fromUtf8("·1"));
+      auto second = rod;
+      second.index = static_cast<std::uint32_t>(previewRods.size());
+      second.start = right.index;
+      second.id = utf8(id + QString::fromUtf8("·2"));
+      previewRods.append(second);
+      for (auto &load : previewPointLoads) {
+        if (load.rod != rod.index) continue;
+        if (load.xi < xi) load.xi /= xi;
+        else if (load.xi > xi) {
+          load.rod = second.index;
+          load.xi = (load.xi - xi) / (1.0 - xi);
+        }
+      }
+    }
     setGeometry(views_[10], previewNodes, previewRods);
     views_[10]->setLoads(previewNodes, previewRods);
-    views_[10]->setPointLoads(pointLoads);
+    views_[10]->setPointLoads(previewPointLoads);
     views_[10]->setReactions({}, reactionActual_, displayDecimals_);
     for (int index = 10; index < 14; ++index) {
       if (index != 10) setGeometry(views_[index], schemeNodes, schemeRods);

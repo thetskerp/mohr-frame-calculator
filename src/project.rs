@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::view_state::CanvasViewState;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 15;
+pub const CURRENT_SCHEMA_VERSION: u32 = 16;
 const PROJECT_FORMAT_ID: &str = "mohr-frame-project";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -122,7 +122,7 @@ fn save_project_with_paths(paths: &ProjectPaths, data: &ProjectData) -> Result<P
         format: PROJECT_FORMAT_ID.into(),
         schema_version: CURRENT_SCHEMA_VERSION,
         created_with: env!("CARGO_PKG_VERSION").into(),
-        minimum_reader: "1.0.0".into(),
+        minimum_reader: "1.0.1".into(),
         data: data.clone(),
     };
     let text = ron::ser::to_string_pretty(&file, ron::ser::PrettyConfig::default())
@@ -436,7 +436,7 @@ mod tests {
     use super::*;
     use crate::{
         fem::SupportKind,
-        force_method::{ForceMethodRequest, HingeCut, SupportRelease},
+        force_method::{ForceMethodRequest, HingeCut, SectionCut, SupportRelease},
         Diagram, Node, Point, SupportDirection, SupportMotion,
     };
 
@@ -513,6 +513,7 @@ mod tests {
                 separated_rods: vec!["AB".into()],
             }],
             member_cuts: vec!["AB".into()],
+            section_cuts: vec![],
             educational_rounding: true,
             check_symmetry: true,
             include_axial: false,
@@ -522,6 +523,29 @@ mod tests {
             schema_version: CURRENT_SCHEMA_VERSION,
             created_with: "0.9.5".into(),
             minimum_reader: "0.9.5".into(),
+            data: data.clone(),
+        };
+        let text = ron::ser::to_string(&file).unwrap();
+        let (restored, migrated) = deserialize_project_text(&text).unwrap();
+        assert!(!migrated);
+        assert_eq!(restored.force_method_request, data.force_method_request);
+    }
+
+    #[test]
+    fn full_section_cut_position_survives_project_roundtrip() {
+        let mut data = sample_data();
+        data.force_method_request = Some(ForceMethodRequest {
+            section_cuts: vec![SectionCut {
+                rod_id: data.model.rods[0].id.clone(),
+                position: 0.37,
+            }],
+            ..Default::default()
+        });
+        let file = ProjectFileV2 {
+            format: PROJECT_FORMAT_ID.into(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            created_with: "1.0.1".into(),
+            minimum_reader: "1.0.1".into(),
             data: data.clone(),
         };
         let text = ron::ser::to_string(&file).unwrap();

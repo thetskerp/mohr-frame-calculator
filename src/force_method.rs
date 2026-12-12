@@ -29,6 +29,13 @@ pub struct HingeCut {
     pub separated_rods: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SectionCut {
+    pub rod_id: String,
+    /// Position measured from the stored start of the member, 0 < position < 1.
+    pub position: f64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "ForceMethodRequestCompat")]
 pub struct ForceMethodRequest {
@@ -36,6 +43,8 @@ pub struct ForceMethodRequest {
     pub hinge_cuts: Vec<HingeCut>,
     /// Стержни с шарнирами на обоих концах, заменяемые парой осевых сил.
     pub member_cuts: Vec<String>,
+    /// Full release of two forces and a moment at a section of a frame member.
+    pub section_cuts: Vec<SectionCut>,
     pub educational_rounding: bool,
     pub check_symmetry: bool,
     /// Include N·n/EA when all EA values are known numerically.
@@ -48,6 +57,7 @@ struct ForceMethodRequestCompat {
     support_releases: Vec<SupportRelease>,
     hinge_cuts: Vec<HingeCut>,
     member_cuts: Vec<String>,
+    section_cuts: Vec<SectionCut>,
     #[serde(rename = "tie_releases")]
     legacy_member_cuts: Vec<String>,
     educational_rounding: bool,
@@ -66,6 +76,7 @@ impl From<ForceMethodRequestCompat> for ForceMethodRequest {
             support_releases: legacy.support_releases,
             hinge_cuts: legacy.hinge_cuts,
             member_cuts: legacy.member_cuts,
+            section_cuts: legacy.section_cuts,
             educational_rounding: legacy.educational_rounding,
             check_symmetry: legacy.check_symmetry,
             include_axial: legacy.include_axial,
@@ -89,6 +100,16 @@ pub struct ReleasedAction {
     pub support_node: Option<usize>,
     /// Удалённый из основной системы стержень, N которого восстанавливается по X.
     pub cut_rod: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SectionCutResult {
+    pub rod_index: usize,
+    pub position: f64,
+    pub left_rod: usize,
+    pub right_rod: usize,
+    pub left_node: usize,
+    pub right_node: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +145,7 @@ pub struct ForceMethodResult {
     pub primary_input: FemProject,
     pub actions: Vec<ReleasedAction>,
     pub cut_members: Vec<usize>,
+    pub section_cuts: Vec<SectionCutResult>,
     pub primary_actual: LoadCaseResult,
     pub unit_cases: Vec<LoadCaseResult>,
     /// Full-precision coefficients used to audit the solved system.
@@ -466,8 +488,157 @@ pub fn calculate(
         });
         cut_members.push(index);
     }
+    let mut section_cuts = Vec::new();
+    for (cut_index, cut) in request.section_cuts.iter().enumerate() {
+        let index = model
+            .rods
+            .iter()
+            .position(|rod| rod.id == cut.rod_id)
+            .ok_or_else(|| format!("Не найден стержень {} для полного разреза", cut.rod_id))?;
+        if cut_members.contains(&index)
+            || section_cuts
+                .iter()
+                .any(|existing: &SectionCutResult| existing.rod_index == index)
+        {
+            return Err(format!(
+                "Стержень {} выбран для разреза повторно",
+                cut.rod_id
+            ));
+        }
+        if !cut.position.is_finite() || !(0.0..1.0).contains(&cut.position) || cut.position == 0.0 {
+            return Err(format!(
+                "Стержень {}: положение разреза должно быть между 0 и 1",
+                cut.rod_id
+            ));
+        }
+        let rod = &model.rods[index];
+        if rod.release_start_moment || rod.release_end_moment {
+            return Err(format!(
+                "Стержень {}: полный разрез сейчас доступен только без концевых шарниров",
+                cut.rod_id
+            ));
+        }
+        if input.members[index]
+            .point_loads
+            .iter()
+            .any(|load| (load.xi - cut.position).abs() <= 1e-9)
+        {
+            return Err(format!("Стержень {}: сечение разреза совпадает с сосредоточенной нагрузкой; сместите разрез", cut.rod_id));
+        }
+        let original = primary_model.rods[index].clone();
+        let original_member = primary_input.members[index].clone();
+        let a = primary_model.nodes[original.start_node].position;
+        let b = primary_model.nodes[original.end_node].position;
+        let position = crate::Point {
+            x: a.x + cut.position * (b.x - a.x),
+            y: a.y + cut.position * (b.y - a.y),
+        };
+        let left_id = format!("{}·L{}", cut.rod_id, cut_index + 1);
+        let right_id = format!("{}·R{}", cut.rod_id, cut_index + 1);
+        let left_node_id = format!("{}·сечение{}L", cut.rod_id, cut_index + 1);
+        let right_node_id = format!("{}·сечение{}R", cut.rod_id, cut_index + 1);
+        if [left_id.as_str(), right_id.as_str()]
+            .iter()
+            .any(|id| primary_model.rods.iter().any(|rod| rod.id == *id))
+            || [left_node_id.as_str(), right_node_id.as_str()]
+                .iter()
+                .any(|id| primary_model.nodes.iter().any(|node| node.id == *id))
+        {
+            return Err(format!(
+                "Стержень {}: служебные имена разреза уже заняты",
+                cut.rod_id
+            ));
+        }
+        let left_node = primary_model.nodes.len();
+        let right_node = left_node + 1;
+        for id in [&left_node_id, &right_node_id] {
+            primary_model.nodes.push(Node {
+                id: id.clone(),
+                position,
+            });
+            let mut node = primary_input.nodes[original.start_node].clone();
+            node.id = id.clone();
+            node.support = SupportKind::Free;
+            node.fx = 0.0;
+            node.fy = 0.0;
+            node.mz = 0.0;
+            primary_input.nodes.push(node);
+        }
+        let mut left = original.clone();
+        left.id = left_id.clone();
+        left.end_node = left_node;
+        left.release_end_moment = false;
+        let mut right = original;
+        right.id = right_id.clone();
+        right.start_node = right_node;
+        right.release_start_moment = false;
+        let mut left_member = original_member.clone();
+        left_member.id = left_id;
+        left_member.end_id = left_node_id;
+        left_member.point_loads = original_member
+            .point_loads
+            .iter()
+            .filter(|load| load.xi < cut.position)
+            .cloned()
+            .map(|mut load| {
+                load.xi /= cut.position;
+                load
+            })
+            .collect();
+        let mut right_member = original_member.clone();
+        right_member.id = right_id;
+        right_member.start_id = right_node_id;
+        right_member.point_loads = original_member
+            .point_loads
+            .iter()
+            .filter(|load| load.xi > cut.position)
+            .cloned()
+            .map(|mut load| {
+                load.xi = (load.xi - cut.position) / (1.0 - cut.position);
+                load
+            })
+            .collect();
+        let right_rod = primary_model.rods.len();
+        primary_model.rods[index] = left;
+        primary_model.rods.push(right);
+        primary_input.members[index] = left_member;
+        primary_input.members.push(right_member);
+        for (name, [fx, fy, mz]) in [
+            ("X", [1.0, 0.0, 0.0]),
+            ("Y", [0.0, 1.0, 0.0]),
+            ("M", [0.0, 0.0, 1.0]),
+        ] {
+            actions.push(ReleasedAction {
+                label: format!("{}: сечение {} {name}", cut.rod_id, cut.position),
+                applied: vec![
+                    NodalAction {
+                        node: left_node,
+                        fx,
+                        fy,
+                        mz,
+                    },
+                    NodalAction {
+                        node: right_node,
+                        fx: -fx,
+                        fy: -fy,
+                        mz: -mz,
+                    },
+                ],
+                support_node: None,
+                cut_rod: None,
+            });
+        }
+        section_cuts.push(SectionCutResult {
+            rod_index: index,
+            position: cut.position,
+            left_rod: index,
+            right_rod,
+            left_node,
+            right_node,
+        });
+    }
     // As in pre-1.0.0, number removed axial members before support releases.
-    actions.rotate_right(cut_members.len());
+    actions.rotate_right(cut_members.len() + 3 * section_cuts.len());
     if actions.len() as isize != redundancy {
         return Err(format!(
             "Выбрано {} заменяющих сил, а лишних связей {redundancy}. Измените основную систему",
@@ -484,7 +655,7 @@ pub fn calculate(
     let solve_primary = |case: &FemProject| {
         if !cut_members.is_empty() {
             case.solve_primary_without_members(&primary_model, &cut_members)
-        } else if request.hinge_cuts.is_empty() {
+        } else if request.hinge_cuts.is_empty() && section_cuts.is_empty() {
             case.solve_for_force_method(&primary_model)
         } else {
             case.solve_primary_temporary(&primary_model)
@@ -518,34 +689,46 @@ pub fn calculate(
     let symmetry = request
         .check_symmetry
         .then(|| check_symmetry(model, input, request.include_axial));
-    let stiffness = stiffnesses(model, input, request.include_axial, &cut_members)?;
-    let numeric_ei = model
+    let (stiffness_model, stiffness_input) = if section_cuts.is_empty() {
+        (model, input)
+    } else {
+        (&primary_model, &primary_input)
+    };
+    let stiffness = stiffnesses(
+        stiffness_model,
+        stiffness_input,
+        request.include_axial,
+        &cut_members,
+    )?;
+    let numeric_ei = stiffness_model
         .rods
         .iter()
         .enumerate()
         .filter(|(index, _)| !cut_members.contains(index))
-        .all(|(index, _)| effective_ei(model, input, index).is_ok_and(|(_, numeric)| numeric));
-    let shared_symbolic_e = model
+        .all(|(index, _)| {
+            effective_ei(stiffness_model, stiffness_input, index).is_ok_and(|(_, numeric)| numeric)
+        });
+    let shared_symbolic_e = stiffness_model
         .rods
         .iter()
         .enumerate()
         .filter(|(index, _)| !cut_members.contains(index))
         .all(|(_, rod)| {
             rod.stiffness_preset_id.is_some_and(|id| {
-                model
+                stiffness_model
                     .stiffness_presets
                     .iter()
                     .any(|preset| preset.id == id && !preset.e.numeric)
             })
         });
-    let full_analytical = model
+    let full_analytical = stiffness_model
         .rods
         .iter()
         .enumerate()
         .filter(|(index, _)| !cut_members.contains(index))
         .all(|(_, rod)| {
             rod.stiffness_preset_id.is_some_and(|id| {
-                model
+                stiffness_model
                     .stiffness_presets
                     .iter()
                     .any(|preset| preset.id == id && preset.all_analytical)
@@ -620,7 +803,7 @@ pub fn calculate(
                 let bending = parts.iter().map(|part| part.bending).sum::<f64>();
                 let axial = parts.iter().map(|part| part.axial).sum::<f64>();
                 let term = FlexibilityTerm {
-                    rod_id: model.rods[rod].id.clone(),
+                    rod_id: stiffness_model.rods[rod].id.clone(),
                     parts,
                     bending,
                     axial,
@@ -699,6 +882,7 @@ pub fn calculate(
         primary_input,
         actions,
         cut_members,
+        section_cuts,
         primary_actual,
         unit_cases,
         raw_matrix,
@@ -1231,6 +1415,107 @@ mod tests {
         fem.nodes[2].normal_deg = 90.0;
         fem.nodes[1].fy = -10.0;
         (model, fem)
+    }
+
+    #[test]
+    fn full_section_cut_matches_fem_with_axial_bending_and_member_loads() {
+        let model = StructuralModel {
+            nodes: [0.0, 4.0]
+                .into_iter()
+                .zip(["A", "B"])
+                .map(|(x, id)| Node {
+                    id: id.into(),
+                    position: Point { x, y: 0.0 },
+                })
+                .collect(),
+            rods: vec![Rod::blank("AB".into(), 0, 1)],
+            target_node: 1,
+            ..Default::default()
+        };
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[1].support = SupportKind::Fixed;
+        input.members[0].ea = 800.0;
+        input.members[0].ei = 120.0;
+        input.members[0].qy = -2.0;
+        input.members[0].point_loads.push(PointLoad {
+            xi: 0.25,
+            fx: 5.0,
+            fy: -3.0,
+            mz: 1.0,
+        });
+        let direct = input.solve(&model).unwrap().actual;
+        let request = ForceMethodRequest {
+            section_cuts: vec![SectionCut {
+                rod_id: "AB".into(),
+                position: 0.5,
+            }],
+            include_axial: true,
+            ..Default::default()
+        };
+        let result = calculate(&model, &input, &request).unwrap();
+        assert_eq!(result.original_redundancy, 3);
+        assert_eq!(result.actions.len(), 3);
+        assert_eq!(result.section_cuts.len(), 1);
+        assert_eq!(result.primary_model.rods.len(), 2);
+        assert_eq!(result.primary_input.members[0].point_loads.len(), 1);
+        assert!(result.primary_input.members[1].point_loads.is_empty());
+        assert_eq!(result.primary_input.members[0].point_loads[0].xi, 0.5);
+        assert!(result.max_compatibility_residual() < 1e-8);
+        let cut = &result.section_cuts[0];
+        for component in 0..3 {
+            assert!(
+                (result.final_case.displacements[cut.left_node][component]
+                    - result.final_case.displacements[cut.right_node][component])
+                    .abs()
+                    < 1e-8
+            );
+        }
+        for x in [0.5, 1.5, 2.5, 3.5] {
+            let actual = if x < 2.0 {
+                result.final_case.members[cut.left_rod].at(x)
+            } else {
+                result.final_case.members[cut.right_rod].at(x - 2.0)
+            };
+            let expected = direct.members[0].at(x);
+            assert!((actual.n - expected.n).abs() < 1e-7, "N at {x}");
+            assert!((actual.q - expected.q).abs() < 1e-7, "Q at {x}");
+            assert!((actual.m - expected.m).abs() < 1e-7, "M at {x}");
+        }
+        for node in 0..2 {
+            for component in 0..3 {
+                assert!(
+                    (result.final_case.reactions[node][component]
+                        - direct.reactions[node][component])
+                        .abs()
+                        < 1e-7
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn full_section_cut_rejects_invalid_position_and_existing_point_load() {
+        let (model, mut input) = beam();
+        input.members[0].point_loads.push(PointLoad {
+            xi: 0.5,
+            fy: -1.0,
+            ..Default::default()
+        });
+        let request = |position| ForceMethodRequest {
+            section_cuts: vec![SectionCut {
+                rod_id: "AB".into(),
+                position,
+            }],
+            ..Default::default()
+        };
+        assert!(calculate(&model, &input, &request(0.0))
+            .unwrap_err()
+            .contains("между 0 и 1"));
+        assert!(calculate(&model, &input, &request(0.5))
+            .unwrap_err()
+            .contains("совпадает с сосредоточенной нагрузкой"));
     }
 
     #[test]

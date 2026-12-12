@@ -404,9 +404,24 @@ fn append_force_method_sections(
     diagrams: &[ForceReportDiagram],
 ) -> Result<(), String> {
     model.validate()?;
-    if !input.is_aligned(model) || result.primary_model.rods.len() != model.rods.len() {
+    if !input.is_aligned(model)
+        || !result.primary_input.is_aligned(&result.primary_model)
+        || result.primary_model.rods.len() != model.rods.len() + result.section_cuts.len()
+        || result.section_cuts.iter().any(|cut| {
+            cut.rod_index >= model.rods.len()
+                || cut.left_rod != cut.rod_index
+                || cut.right_rod >= result.primary_model.rods.len()
+                || cut.left_node >= result.primary_model.nodes.len()
+                || cut.right_node >= result.primary_model.nodes.len()
+        })
+    {
         return Err("схема метода сил не соответствует текущему проекту".into());
     }
+    let (stiffness_model, stiffness_input) = if result.section_cuts.is_empty() {
+        (model, input)
+    } else {
+        (&result.primary_model, &result.primary_input)
+    };
     if result.actions.len() != result.unit_cases.len()
         || result.actions.len() != result.equations.len()
         || result.actions.len() != result.redundants.len()
@@ -456,13 +471,13 @@ fn append_force_method_sections(
             false,
         ));
     }
-    let ei_rows = model
+    let ei_rows = stiffness_model
         .rods
         .iter()
         .enumerate()
         .filter(|(index, _)| !result.cut_members.contains(index))
         .map(|(index, rod)| {
-            let (value, numeric) = effective_ei(model, input, index)?;
+            let (value, numeric) = effective_ei(stiffness_model, stiffness_input, index)?;
             Ok(vec![
                 rod.id.clone(),
                 if numeric {
@@ -472,7 +487,7 @@ fn append_force_method_sections(
                         "{} · {}",
                         format_number(value),
                         if let Some(id) = rod.stiffness_preset_id {
-                            if model
+                            if stiffness_model
                                 .stiffness_presets
                                 .iter()
                                 .any(|preset| preset.id == id && preset.all_analytical)
@@ -489,15 +504,15 @@ fn append_force_method_sections(
                 if rod.stiffness_preset_id.is_some() {
                     "Набор E/A/I".to_string()
                 } else if rod.rigidity_preset_id.is_some() {
-                    let preset = model.rigidity_value(rod, Rigidity::Symbolic)?;
+                    let preset = stiffness_model.rigidity_value(rod, Rigidity::Symbolic)?;
                     if preset.numeric {
                         "Численный набор EI".to_string()
-                    } else if input.members[index].ei > 0.0 {
+                    } else if stiffness_input.members[index].ei > 0.0 {
                         "Коэффициент набора × базовое EI".to_string()
                     } else {
                         "Аналитический набор EI".to_string()
                     }
-                } else if input.members[index].ei > 0.0 {
+                } else if stiffness_input.members[index].ei > 0.0 {
                     "Численное EI МКЭ".to_string()
                 } else {
                     "Коэффициент стержня".to_string()
@@ -510,14 +525,16 @@ fn append_force_method_sections(
         &["Стержень", "EI в методе сил", "Источник"],
         &ei_rows,
     ));
-    if model
+    if stiffness_model
         .rods
         .iter()
         .enumerate()
         .filter(|(index, _)| !result.cut_members.contains(index))
-        .all(|(index, _)| effective_ei(model, input, index).is_ok_and(|(_, numeric)| !numeric))
+        .all(|(index, _)| {
+            effective_ei(stiffness_model, stiffness_input, index).is_ok_and(|(_, numeric)| !numeric)
+        })
     {
-        let active_rods = model
+        let active_rods = stiffness_model
             .rods
             .iter()
             .enumerate()
@@ -526,7 +543,7 @@ fn append_force_method_sections(
             .collect::<Vec<_>>();
         let base = if active_rods.iter().all(|rod| {
             rod.stiffness_preset_id.is_some_and(|id| {
-                model
+                stiffness_model
                     .stiffness_presets
                     .iter()
                     .any(|preset| preset.id == id && preset.all_analytical)
@@ -562,8 +579,22 @@ fn append_force_method_sections(
             "Исходная схема, загружение и фактические реакции",
             render_unified_scheme_png(model, input, physical)?,
         );
-        append_fem_reactions(body, model, input, "Итоговые реакции опор", physical, None);
-        append_method_global_equilibrium(body, model, input, physical);
+        if !result.section_cuts.is_empty() {
+            body.push_str(&paragraph(
+                "Узловой баланс итоговой системы показан по двум временным частям разрезанного стержня; их внутренние действия взаимно уравновешиваются.",
+                None,
+                false,
+            ));
+        }
+        append_fem_reactions(
+            body,
+            stiffness_model,
+            stiffness_input,
+            "Итоговые реакции опор",
+            physical,
+            None,
+        );
+        append_method_global_equilibrium(body, stiffness_model, stiffness_input, physical);
     }
 
     body.push_str(&heading("2. Основная система", 1));
@@ -589,6 +620,26 @@ fn append_force_method_sections(
             ));
         }
     }
+    if !result.section_cuts.is_empty() {
+        body.push_str(&paragraph(
+            "Полный разрез обычного стержня выполнен во временной основной системе. Обе части сохраняют жёсткость и нагрузки исходного стержня и участвуют в перемножении эпюр. Сечение заменено тремя парами равных противоположных действий: Fₓ, Fᵧ и Mᶻ. Положительные направления заданы в глобальных осях.",
+            None,
+            false,
+        ));
+        for cut in &result.section_cuts {
+            let original = &model.rods[cut.rod_index].id;
+            let left = &result.primary_model.rods[cut.left_rod].id;
+            let right = &result.primary_model.rods[cut.right_rod].id;
+            body.push_str(&paragraph(
+                &format!("Стержень {original}: сечение ξ = {}; части {left} и {right} встречаются в узлах {} и {}. Одинаковые координаты узлов обозначают разные стороны разреза.",
+                    method_precise_number(cut.position),
+                    result.primary_model.nodes[cut.left_node].id,
+                    result.primary_model.nodes[cut.right_node].id),
+                None,
+                false,
+            ));
+        }
+    }
     append_method_image(
         body,
         images,
@@ -598,6 +649,7 @@ fn append_force_method_sections(
             &result.primary_input,
             &result.actions,
             &result.cut_members,
+            &result.section_cuts,
         )?,
     );
     append_method_image(
@@ -670,6 +722,10 @@ fn append_force_method_sections(
                 .into(),
                 if result.cut_members.contains(&index) {
                     "разрезан"
+                } else if result.section_cuts.iter().any(|cut| cut.left_rod == index) {
+                    "часть до сечения"
+                } else if result.section_cuts.iter().any(|cut| cut.right_rod == index) {
+                    "часть после сечения"
                 } else {
                     "стержень"
                 }
@@ -820,8 +876,8 @@ fn append_force_method_sections(
 
     body.push_str(&heading("6. Перемножение эпюр", 1));
     let product_context = MethodProductContext {
-        model,
-        input,
+        model: stiffness_model,
+        input: stiffness_input,
         scale: result.flexibility_scale,
         include_axial: result.used_axial,
         educational: result.educational_rounding,
@@ -856,7 +912,7 @@ fn append_force_method_sections(
                 &result.unit_cases[col]
             };
             for term in rod_terms {
-                let rod_index = model
+                let rod_index = stiffness_model
                     .rods
                     .iter()
                     .position(|rod| rod.id == term.rod_id)
@@ -908,6 +964,13 @@ fn append_force_method_sections(
         None,
         false,
     ));
+    if !result.section_cuts.is_empty() {
+        body.push_str(&paragraph(
+            "В итоговых эпюрах части с обозначениями ·L и ·R вместе образуют исходный стержень; координата каждой части отсчитывается от её собственного начала.",
+            None,
+            false,
+        ));
+    }
     for quantity in [FemQuantity::Moment, FemQuantity::Normal, FemQuantity::Shear] {
         append_method_diagram(
             body,
@@ -2608,6 +2671,7 @@ fn render_method_primary_actions_png(
     input: &FemProject,
     actions: &[ReleasedAction],
     inactive_members: &[usize],
+    section_cuts: &[crate::force_method::SectionCutResult],
 ) -> Result<Vec<u8>, String> {
     let base = render_fem_scheme_png_with_inactive_members(model, input, inactive_members)?;
     let mut image = image::load_from_memory(&base)
@@ -2645,11 +2709,30 @@ fn render_method_primary_actions_png(
                 .nodes
                 .get(load.node)
                 .ok_or("узел заменяющего действия не найден")?;
-            let p = (
+            let mut p = (
                 (ox + (node.position.x - min_x) * scale).round() as i32,
                 (REPORT_IMAGE_HEIGHT as f64 - oy - (node.position.y - min_y) * scale).round()
                     as i32,
             );
+            if let Some((cut, side)) = section_cuts.iter().find_map(|cut| {
+                if load.node == cut.left_node {
+                    Some((cut, -1.0))
+                } else if load.node == cut.right_node {
+                    Some((cut, 1.0))
+                } else {
+                    None
+                }
+            }) {
+                let left = &model.rods[cut.left_rod];
+                let start = model.nodes[left.start_node].position;
+                let end = model.nodes[left.end_node].position;
+                let length = (end.x - start.x).hypot(end.y - start.y);
+                if length > 0.0 {
+                    p.0 += (side * (end.x - start.x) / length * 14.0).round() as i32;
+                    p.1 -= (side * (end.y - start.y) / length * 14.0).round() as i32;
+                    draw_circle(&mut image, p, 5, color, 2);
+                }
+            }
             let label = format!("X{} = 1", index + 1);
             if action.cut_rod.is_some() {
                 let force = (load.fx, -load.fy);
@@ -4688,7 +4771,7 @@ fn crc32(data: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use crate::fem::{FemProject, SupportKind};
-    use crate::force_method::{ForceMethodRequest, HingeCut, SupportRelease};
+    use crate::force_method::{ForceMethodRequest, HingeCut, SectionCut, SupportRelease};
     use crate::{
         DiagramKind, FiberSide, Node, Ordinate, Point, Rod, SupportDirection, SupportMotion,
     };
@@ -5080,6 +5163,69 @@ mod tests {
         assert!(xml.contains("нулевое изменение расстояния"));
         assert!(xml.contains("Стержень R5"));
         assert!(xml.contains("Единичные силы для X1"));
+    }
+
+    #[test]
+    fn force_method_report_details_both_parts_of_full_section_cut() {
+        let model = StructuralModel {
+            nodes: [
+                Node {
+                    id: "A".into(),
+                    position: Point { x: 0.0, y: 0.0 },
+                },
+                Node {
+                    id: "B".into(),
+                    position: Point { x: 6.0, y: 0.0 },
+                },
+            ]
+            .into_iter()
+            .collect(),
+            rods: vec![Rod::blank("AB".into(), 0, 1)],
+            target_node: 0,
+            ..Default::default()
+        };
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[1].support = SupportKind::Fixed;
+        input.members[0].ea = 1000.0;
+        input.members[0].ei = 100.0;
+        input.members[0].qy = -2.0;
+        let result = crate::force_method::calculate(
+            &model,
+            &input,
+            &ForceMethodRequest {
+                section_cuts: vec![SectionCut {
+                    rod_id: "AB".into(),
+                    position: 0.5,
+                }],
+                include_axial: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.section_cuts.len(), 1);
+        assert_eq!(result.actions.len(), 3);
+        let bytes = build_force_method_word_report(&model, &input, &result).unwrap();
+        assert_valid_docx_parts(&bytes);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        for expected in [
+            "Стержень AB",
+            "AB·L",
+            "AB·R",
+            "часть до сечения",
+            "часть после сечения",
+            "Mᶻ",
+            "X3",
+        ] {
+            assert!(xml.contains(expected), "{expected} отсутствует в отчёте");
+        }
     }
 
     #[test]

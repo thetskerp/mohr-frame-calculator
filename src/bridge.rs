@@ -15,7 +15,9 @@ use crate::{
     },
     fem::{FemMember, FemNode, FemProject, FemResult, PointLoad, SupportKind, UnitComponent},
     floor_scheme::FloorScheme,
-    force_method::{self, ForceMethodRequest, ForceMethodResult, HingeCut, SupportRelease},
+    force_method::{
+        self, ForceMethodRequest, ForceMethodResult, HingeCut, SectionCut, SupportRelease,
+    },
     import::{import_csv_directory, import_xlsx, ImportedModel},
     next_node_id,
     project::{
@@ -188,6 +190,11 @@ pub mod ffi {
         separated_rods: Vec<u32>,
     }
 
+    struct ForceSectionCutDto {
+        rod_index: u32,
+        position: f64,
+    }
+
     struct ForceMethodOptionsDto {
         educational_rounding: bool,
         check_symmetry: bool,
@@ -293,6 +300,7 @@ pub mod ffi {
             supports: Vec<ForceSupportReleaseDto>,
             hinges: Vec<ForceHingeCutDto>,
             member_cuts: Vec<u32>,
+            section_cuts: Vec<ForceSectionCutDto>,
             educational_rounding: bool,
             check_symmetry: bool,
             include_axial: bool,
@@ -302,6 +310,7 @@ pub mod ffi {
             supports: Vec<ForceSupportReleaseDto>,
             hinges: Vec<ForceHingeCutDto>,
             member_cuts: Vec<u32>,
+            section_cuts: Vec<ForceSectionCutDto>,
             educational_rounding: bool,
             check_symmetry: bool,
             include_axial: bool,
@@ -310,9 +319,12 @@ pub mod ffi {
             -> Vec<ForceSupportReleaseDto>;
         fn document_force_method_saved_hinges(document: &Document) -> Vec<ForceHingeCutDto>;
         fn document_force_method_saved_member_cuts(document: &Document) -> Vec<u32>;
+        fn document_force_method_saved_section_cuts(document: &Document)
+            -> Vec<ForceSectionCutDto>;
         fn document_force_method_saved_options(document: &Document) -> ForceMethodOptionsDto;
         fn document_force_method_nodes(document: &Document, unit_case: i32) -> Vec<NodeDto>;
         fn document_force_method_rods(document: &Document) -> Vec<RodDto>;
+        fn document_force_method_point_loads(document: &Document) -> Vec<PointLoadDto>;
         fn document_force_method_units(document: &Document) -> Vec<String>;
         fn document_force_method_curve(
             document: &Document,
@@ -1214,6 +1226,7 @@ fn force_method_request_from_dtos(
     supports: Vec<ffi::ForceSupportReleaseDto>,
     hinges: Vec<ffi::ForceHingeCutDto>,
     member_cuts: Vec<u32>,
+    section_cuts: Vec<ffi::ForceSectionCutDto>,
     educational_rounding: bool,
     check_symmetry: bool,
     include_axial: bool,
@@ -1281,6 +1294,23 @@ fn force_method_request_from_dtos(
                     .ok_or_else(|| format!("Стержень с индексом {index} не найден"))
             })
             .collect::<Result<Vec<_>, _>>()?,
+        section_cuts: section_cuts
+            .into_iter()
+            .map(|cut| {
+                let rod_id = document
+                    .data
+                    .model
+                    .rods
+                    .get(cut.rod_index as usize)
+                    .ok_or_else(|| format!("Стержень с индексом {} не найден", cut.rod_index))?
+                    .id
+                    .clone();
+                Ok(SectionCut {
+                    rod_id,
+                    position: cut.position,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?,
         educational_rounding,
         check_symmetry,
         include_axial,
@@ -1293,6 +1323,7 @@ fn document_set_force_method_request(
     supports: Vec<ffi::ForceSupportReleaseDto>,
     hinges: Vec<ffi::ForceHingeCutDto>,
     member_cuts: Vec<u32>,
+    section_cuts: Vec<ffi::ForceSectionCutDto>,
     educational_rounding: bool,
     check_symmetry: bool,
     include_axial: bool,
@@ -1302,6 +1333,7 @@ fn document_set_force_method_request(
         supports,
         hinges,
         member_cuts,
+        section_cuts,
         educational_rounding,
         check_symmetry,
         include_axial,
@@ -1318,6 +1350,7 @@ fn document_solve_force_method(
     supports: Vec<ffi::ForceSupportReleaseDto>,
     hinges: Vec<ffi::ForceHingeCutDto>,
     member_cuts: Vec<u32>,
+    section_cuts: Vec<ffi::ForceSectionCutDto>,
     educational_rounding: bool,
     check_symmetry: bool,
     include_axial: bool,
@@ -1327,6 +1360,7 @@ fn document_solve_force_method(
         supports,
         hinges,
         member_cuts,
+        section_cuts,
         educational_rounding,
         check_symmetry,
         include_axial,
@@ -1431,6 +1465,31 @@ fn document_force_method_saved_member_cuts(document: &Document) -> Vec<u32> {
         })
 }
 
+fn document_force_method_saved_section_cuts(document: &Document) -> Vec<ffi::ForceSectionCutDto> {
+    document
+        .data
+        .force_method_request
+        .as_ref()
+        .map_or_else(Vec::new, |request| {
+            request
+                .section_cuts
+                .iter()
+                .filter_map(|cut| {
+                    document
+                        .data
+                        .model
+                        .rods
+                        .iter()
+                        .position(|rod| rod.id == cut.rod_id)
+                        .map(|index| ffi::ForceSectionCutDto {
+                            rod_index: index as u32,
+                            position: cut.position,
+                        })
+                })
+                .collect()
+        })
+}
+
 fn document_force_method_saved_options(document: &Document) -> ffi::ForceMethodOptionsDto {
     let request = document.data.force_method_request.as_ref();
     ffi::ForceMethodOptionsDto {
@@ -1520,6 +1579,32 @@ fn document_force_method_rods(document: &Document) -> Vec<ffi::RodDto> {
         .collect()
 }
 
+fn document_force_method_point_loads(document: &Document) -> Vec<ffi::PointLoadDto> {
+    let Some(result) = &document.force_method_result else {
+        return document_point_loads(document);
+    };
+    result
+        .primary_input
+        .members
+        .iter()
+        .enumerate()
+        .flat_map(|(rod, member)| {
+            member
+                .point_loads
+                .iter()
+                .enumerate()
+                .map(move |(index, load)| ffi::PointLoadDto {
+                    rod: rod as u32,
+                    index: index as u32,
+                    xi: load.xi,
+                    fx: load.fx,
+                    fy: load.fy,
+                    mz: load.mz,
+                })
+        })
+        .collect()
+}
+
 fn document_force_method_units(document: &Document) -> Vec<String> {
     document
         .force_method_result
@@ -1558,7 +1643,8 @@ fn document_force_method_curve(
     let Some(case) = force_method_case(result, stage, unit_case) else {
         return Vec::new();
     };
-    case.members
+    let mut curve = case
+        .members
         .iter()
         .enumerate()
         .filter(|(index, _)| stage == 2 || !result.cut_members.contains(index))
@@ -1589,9 +1675,26 @@ fn document_force_method_curve(
                     x
                 };
                 let section = member.at(sample_x);
+                let (rod_index, diagram_t) = if stage == 2 {
+                    result
+                        .section_cuts
+                        .iter()
+                        .find_map(|cut| {
+                            if index == cut.left_rod {
+                                Some((cut.rod_index, t * cut.position))
+                            } else if index == cut.right_rod {
+                                Some((cut.rod_index, cut.position + t * (1.0 - cut.position)))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or((index, t))
+                } else {
+                    (index, t)
+                };
                 ffi::CurvePointDto {
-                    rod_index: index as u32,
-                    t,
+                    rod_index: rod_index as u32,
+                    t: diagram_t,
                     value: match field {
                         1 => section.n,
                         2 => section.q,
@@ -1600,7 +1703,11 @@ fn document_force_method_curve(
                 }
             })
         })
-        .collect()
+        .collect::<Vec<_>>();
+    curve.sort_by(|a, b: &ffi::CurvePointDto| {
+        a.rod_index.cmp(&b.rod_index).then(a.t.total_cmp(&b.t))
+    });
+    curve
 }
 
 fn document_force_method_reactions(
@@ -3158,6 +3265,43 @@ fn document_apply_import(document: &mut Document, draft: Box<ImportDraft>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_section_cut_final_curve_uses_original_member_coordinates() {
+        let mut document = new_document();
+        document_add_node(&mut document, "A", 0.0, 0.0).unwrap();
+        document_add_node(&mut document, "B", 4.0, 0.0).unwrap();
+        document_add_rod(&mut document, "AB", 0, 1).unwrap();
+        document_set_fem_node(&mut document, 0, 1, 90.0, 0.0, 0.0, 0.0).unwrap();
+        document_set_fem_node(&mut document, 1, 1, 90.0, 0.0, 0.0, 0.0).unwrap();
+        document_set_fem_rod(&mut document, 0, 0.0, -2.0, 800.0, 120.0).unwrap();
+        document_add_point_load(&mut document, 0, 0.75, 0.0, -1.0, 0.0).unwrap();
+        document_solve_force_method(
+            &mut document,
+            vec![],
+            vec![],
+            vec![],
+            vec![ffi::ForceSectionCutDto {
+                rod_index: 0,
+                position: 0.35,
+            }],
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        let curve = document_force_method_curve(&document, 2, 0, 0);
+        assert!(curve.len() > 160);
+        assert!(curve.iter().all(|point| point.rod_index == 0));
+        assert_eq!(curve.first().unwrap().t, 0.0);
+        assert_eq!(curve.last().unwrap().t, 1.0);
+        assert!(curve.windows(2).all(|pair| pair[0].t <= pair[1].t));
+        assert!(curve.iter().any(|point| (point.t - 0.35).abs() < 1e-12));
+        let loads = document_force_method_point_loads(&document);
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].rod, 1);
+        assert!((loads[0].xi - (0.75 - 0.35) / 0.65).abs() < 1e-12);
+    }
 
     #[test]
     fn editing_fem_ei_releases_only_generated_assignment() {
