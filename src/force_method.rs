@@ -1218,7 +1218,7 @@ fn solve_canonical(
     Ok(result)
 }
 
-fn combine_cases(
+pub(crate) fn combine_cases(
     actual: &LoadCaseResult,
     unit_cases: &[LoadCaseResult],
     redundants: &[f64],

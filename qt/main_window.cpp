@@ -194,11 +194,15 @@ void MainWindow::setupUi() {
   auto *viewMenu = menuBar()->addMenu(tr("Вид"));
   addAction(viewMenu, tr("Вписать схему"), [this] {
     for (auto *view : views_) view->resetView();
+    if (forceSumView_) forceSumView_->resetView();
+    for (auto *view : forceContributionViews_) view->resetView();
   });
   auto *values = viewMenu->addAction(tr("Показывать ординаты"));
   values->setCheckable(true); values->setChecked(true);
   connect(values, &QAction::toggled, this, [this](bool v) {
     showValues_ = v; for (auto *view : views_) view->setShowValues(v);
+    if (forceSumView_) forceSumView_->setShowValues(v);
+    for (auto *view : forceContributionViews_) view->setShowValues(v);
   });
   viewMenu->addSeparator();
 
@@ -612,6 +616,48 @@ void MainWindow::setupUi() {
     forceProducts_ = new QTextEdit;
     forceProducts_->setReadOnly(true);
     forceMethodTabs_->addTab(forceProducts_, tr("Перемножение эпюр"));
+    forceSumPage_ = new QWidget;
+    auto *sumLayout = new QVBoxLayout(forceSumPage_);
+    auto *sumControls = new QHBoxLayout;
+    sumControls->addWidget(new QLabel(tr("Этап сложения:")));
+    forceSumStepChoice_ = new QComboBox;
+    sumControls->addWidget(forceSumStepChoice_, 1);
+    sumLayout->addLayout(sumControls);
+    forceSumView_ = new FrameView;
+    forceSumView_->setDiagramOnly(true);
+    forceSumView_->setUseLocalAxesForDiagram(true);
+    sumLayout->addWidget(forceSumView_, 1);
+    auto *sectionControls = new QHBoxLayout;
+    sectionControls->addWidget(new QLabel(tr("Стержень:")));
+    forceSumRodChoice_ = new QComboBox;
+    sectionControls->addWidget(forceSumRodChoice_, 1);
+    sectionControls->addWidget(new QLabel(tr("ξ от начального узла:")));
+    forceSumPosition_ = number(0.0, 3);
+    forceSumPosition_->setRange(0.0, 1.0);
+    forceSumPosition_->setSingleStep(0.05);
+    sectionControls->addWidget(forceSumPosition_);
+    sectionControls->addWidget(new QLabel(tr("Сторона:")));
+    forceSumSideChoice_ = choice({tr("Слева"), tr("Справа")});
+    sectionControls->addWidget(forceSumSideChoice_);
+    sumLayout->addLayout(sectionControls);
+    forceSumTable_ = new QTableWidget;
+    forceSumTable_->setColumnCount(5);
+    forceSumTable_->setHorizontalHeaderLabels({tr("Слагаемое"), tr("Ордината Mᵢ"),
+      tr("Xᵢ"), tr("Вклад"), tr("Накопленная сумма")});
+    forceSumTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    forceSumTable_->verticalHeader()->hide();
+    forceSumTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    forceSumTable_->setMaximumHeight(230);
+    sumLayout->addWidget(forceSumTable_);
+    connect(forceSumStepChoice_, &QComboBox::currentIndexChanged, this,
+            [this] { refreshForceMethodViews(); });
+    connect(forceSumRodChoice_, &QComboBox::currentIndexChanged, this,
+            [this] { refreshForceMethodSumTable(); });
+    connect(forceSumPosition_, &QDoubleSpinBox::valueChanged, this,
+            [this] { refreshForceMethodSumTable(); });
+    connect(forceSumSideChoice_, &QComboBox::currentIndexChanged, this,
+            [this] { refreshForceMethodSumTable(); });
+    forceMethodTabs_->addTab(forceSumPage_, tr("Сложение эпюр M"));
     forceMethodTabs_->addTab(diagramPage(views_[13], &forceFinalDiagramChoice_,
       tr("Итоговая эпюра:")), tr("Итоговые эпюры"));
     forceChecks_ = new QTextEdit;
@@ -1535,7 +1581,7 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
 void MainWindow::updateTitle() {
   const QString path = qs(mohr::document_path(*document_));
   setWindowTitle((path.isEmpty() ? tr("Новая схема") : QFileInfo(path).fileName()) +
-                 " — Mohr Frame 1.0.2");
+                 " — Mohr Frame 1.0.3");
 }
 void MainWindow::restoreUiSettings() {
   QSettings s;
@@ -2143,6 +2189,7 @@ void MainWindow::solveForceMethod() {
       for (const auto &label : mohr::document_force_method_units(*document_))
         forceUnitChoice_->addItem(qs(label));
     }
+    rebuildForceMethodContributionTabs();
     forceEquations_->setPlainText(qs(mohr::document_force_method_details(*document_, 1)));
     forceProducts_->setPlainText(qs(mohr::document_force_method_details(*document_, 2)));
     forceChecks_->setPlainText(qs(mohr::document_force_method_details(*document_, 3)));
@@ -2153,18 +2200,112 @@ void MainWindow::solveForceMethod() {
     statusBar()->showMessage(tr("Метод сил рассчитан за %1 мс").arg(timer.elapsed()), 10000);
   } catch (const std::exception &error) {
     forceMethodSolved_ = false;
+    rebuildForceMethodContributionTabs();
     showError(QString::fromUtf8(error.what()));
+  }
+}
+
+void MainWindow::rebuildForceMethodContributionTabs() {
+  for (auto *page : forceContributionPages_) {
+    forceMethodTabs_->removeTab(forceMethodTabs_->indexOf(page));
+    page->deleteLater();
+  }
+  forceContributionPages_.clear();
+  forceContributionViews_.clear();
+  forceContributionLabels_.clear();
+  const QSignalBlocker stepBlocked(forceSumStepChoice_);
+  const QSignalBlocker rodBlocked(forceSumRodChoice_);
+  forceSumStepChoice_->clear();
+  forceSumRodChoice_->clear();
+  if (!forceMethodSolved_) {
+    forceSumTable_->setRowCount(0);
+    return;
+  }
+  const auto units = mohr::document_force_method_units(*document_);
+  forceSumStepChoice_->addItem(tr("Грузовая Mₚ"));
+  for (std::size_t index = 0; index < units.size(); ++index) {
+    auto *page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    auto *label = new QLabel;
+    label->setWordWrap(true);
+    layout->addWidget(label);
+    auto *view = new FrameView;
+    view->setDiagramOnly(true);
+    view->setUseLocalAxesForDiagram(true);
+    view->setShowValues(showValues_);
+    view->setColors(colors_);
+    layout->addWidget(view, 1);
+    forceMethodTabs_->insertTab(forceMethodTabs_->indexOf(forceSumPage_), page,
+      tr("X%1·M%1").arg(index + 1));
+    forceContributionPages_.append(page);
+    forceContributionViews_.append(view);
+    forceContributionLabels_.append(label);
+    forceSumStepChoice_->addItem(tr("Mₚ + первые %1 вкладов").arg(index + 1));
+  }
+  const auto rods = mohr::document_rods(*document_);
+  const auto nodes = mohr::document_nodes(*document_);
+  for (const auto &rod : rods) {
+    QString label = qs(rod.id);
+    if (rod.start < nodes.size() && rod.end < nodes.size())
+      label += tr(" (%1 → %2)").arg(qs(nodes[rod.start].id), qs(nodes[rod.end].id));
+    forceSumRodChoice_->addItem(label, static_cast<int>(rod.index));
+  }
+  forceSumStepChoice_->setCurrentIndex(static_cast<int>(units.size()));
+  forceSumRodChoice_->setCurrentIndex(0);
+}
+
+void MainWindow::refreshForceMethodSumTable() {
+  if (!forceMethodSolved_ || !forceSumTable_ || forceSumRodChoice_->currentIndex() < 0) {
+    if (forceSumTable_) forceSumTable_->setRowCount(0);
+    return;
+  }
+  const auto values = mohr::document_force_method_redundants(*document_);
+  const int rod = forceSumRodChoice_->currentData().toInt();
+  const double t = forceSumPosition_->value();
+  const int side = forceSumSideChoice_->currentIndex();
+  forceSumTable_->setRowCount(static_cast<int>(values.size()) + 2);
+  try {
+    const double primary = mohr::document_force_method_ordinate(*document_, 4, 0, 0, rod, t, side);
+    put(forceSumTable_, 0, 0, tr("Грузовая Mₚ"));
+    put(forceSumTable_, 0, 1, fmt(primary, displayDecimals_));
+    put(forceSumTable_, 0, 2, {});
+    put(forceSumTable_, 0, 3, fmt(primary, displayDecimals_));
+    put(forceSumTable_, 0, 4, fmt(primary, displayDecimals_));
+    for (std::size_t index = 0; index < values.size(); ++index) {
+      const int row = static_cast<int>(index) + 1;
+      const double unit = mohr::document_force_method_ordinate(*document_, 1, index, 0, rod, t, side);
+      const double contribution = mohr::document_force_method_ordinate(*document_, 3, index, 0, rod, t, side);
+      const double partial = mohr::document_force_method_ordinate(*document_, 4, index + 1, 0, rod, t, side);
+      put(forceSumTable_, row, 0, tr("X%1·M%1").arg(index + 1));
+      put(forceSumTable_, row, 1, fmt(unit, displayDecimals_));
+      put(forceSumTable_, row, 2, fmt(values[index], displayDecimals_));
+      put(forceSumTable_, row, 3, fmt(contribution, displayDecimals_));
+      put(forceSumTable_, row, 4, fmt(partial, displayDecimals_));
+    }
+    const int last = static_cast<int>(values.size()) + 1;
+    const double finalValue = mohr::document_force_method_ordinate(*document_, 2, 0, 0, rod, t, side);
+    put(forceSumTable_, last, 0, tr("Итоговая M"));
+    put(forceSumTable_, last, 1, {});
+    put(forceSumTable_, last, 2, {});
+    put(forceSumTable_, last, 3, {});
+    put(forceSumTable_, last, 4, fmt(finalValue, displayDecimals_));
+  } catch (const std::exception &error) {
+    forceSumTable_->setRowCount(0);
+    statusBar()->showMessage(QString::fromUtf8(error.what()), 10000);
   }
 }
 
 void MainWindow::refreshForceMethodViews() {
   if (!forceMethodSolved_) {
+    if (!forceContributionPages_.isEmpty()) rebuildForceMethodContributionTabs();
     const QString pending = tr("Результат не рассчитан для текущего выбора основной системы.");
     forceEquations_->setPlainText(pending);
     forceProducts_->setPlainText(pending);
     forceChecks_->setPlainText(pending);
   }
   for (int index = 9; index < 14; ++index) views_[index]->beginUpdate();
+  forceSumView_->beginUpdate();
+  for (auto *view : forceContributionViews_) view->beginUpdate();
   const auto originalNodes = mohr::document_nodes(*document_);
   const auto originalRods = mohr::document_rods(*document_);
   QSet<QString> selectedMemberCuts;
@@ -2263,6 +2404,33 @@ void MainWindow::refreshForceMethodViews() {
       view->setDiagram(curve, QStringList{"M", "N", "Q"}.value(field),
         colors_.diagrams, displayDecimals_);
     }
+    for (int index = 0; index < forceContributionViews_.size(); ++index) {
+      auto *view = forceContributionViews_[index];
+      setGeometry(view, schemeNodes, schemeRods);
+      QVector<mohr::CurvePointDto> curve;
+      for (const auto &point : mohr::document_force_method_curve(*document_, 3, index, 0))
+        curve.append(point);
+      view->setDiagramPositiveAlongLocalY(false);
+      view->setDiagram(curve, tr("X%1·M%1").arg(index + 1),
+                       colors_.diagrams, displayDecimals_);
+    }
+    setGeometry(forceSumView_, schemeNodes, schemeRods);
+    const int step = std::max(0, forceSumStepChoice_->currentIndex());
+    if (step == forceContributionViews_.size())
+      forceSumView_->setCutRods(QVector<bool>(schemeRods.size(), false));
+    QVector<mohr::CurvePointDto> sumCurve;
+    for (const auto &point : mohr::document_force_method_curve(*document_, 4, step, 0))
+      sumCurve.append(point);
+    forceSumView_->setDiagramPositiveAlongLocalY(false);
+    forceSumView_->setDiagram(sumCurve, tr("Mₚ + ΣXᵢMᵢ"),
+                              colors_.diagrams, displayDecimals_);
+    const auto units = mohr::document_force_method_units(*document_);
+    const auto values = mohr::document_force_method_redundants(*document_);
+    for (int index = 0; index < forceContributionLabels_.size()
+         && index < static_cast<int>(units.size()) && index < static_cast<int>(values.size()); ++index)
+      forceContributionLabels_[index]->setText(
+        tr("X%1 = %2 · %3. Показана эпюра X%1·M%1.")
+          .arg(index + 1).arg(fmt(values[index], displayDecimals_)).arg(qs(units[index])));
   } else {
     views_[9]->setReactions({}, reactionActual_, displayDecimals_);
     auto previewNodes = schemeNodes;
@@ -2366,6 +2534,17 @@ void MainWindow::refreshForceMethodViews() {
       views_[index]->setDiagram({}, QString(), colors_.diagrams, displayDecimals_);
       if (index == 12) views_[index]->setLoads({}, {});
     }
+    setGeometry(forceSumView_, schemeNodes, schemeRods);
+    forceSumView_->setDiagram({}, QString(), colors_.diagrams, displayDecimals_);
   }
   for (int index = 9; index < 14; ++index) views_[index]->endUpdate();
+  forceSumView_->setColors(colors_);
+  forceSumView_->setShowValues(showValues_);
+  forceSumView_->endUpdate();
+  for (auto *view : forceContributionViews_) {
+    view->setColors(colors_);
+    view->setShowValues(showValues_);
+    view->endUpdate();
+  }
+  refreshForceMethodSumTable();
 }

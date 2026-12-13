@@ -64,6 +64,8 @@ private:
     rust::Vec<mohr::ForceSectionCutDto> &sectionCuts);
   void refreshForceMethodChoices();
   void refreshForceMethodViews();
+  void rebuildForceMethodContributionTabs();
+  void refreshForceMethodSumTable();
   void showError(const QString &message);
   QString pathForSave();
   QVector<QPointF> points() const;
@@ -97,6 +99,16 @@ private:
   QComboBox *forceLoadDiagramChoice_ = nullptr;
   QComboBox *forceDiagramChoice_ = nullptr;
   QComboBox *forceFinalDiagramChoice_ = nullptr;
+  QVector<FrameView*> forceContributionViews_;
+  QVector<QWidget*> forceContributionPages_;
+  QVector<QLabel*> forceContributionLabels_;
+  QWidget *forceSumPage_ = nullptr;
+  FrameView *forceSumView_ = nullptr;
+  QComboBox *forceSumStepChoice_ = nullptr;
+  QComboBox *forceSumRodChoice_ = nullptr;
+  QDoubleSpinBox *forceSumPosition_ = nullptr;
+  QComboBox *forceSumSideChoice_ = nullptr;
+  QTableWidget *forceSumTable_ = nullptr;
   QTextEdit *forceEquations_ = nullptr;
   QTextEdit *forceProducts_ = nullptr;
   QTextEdit *forceChecks_ = nullptr;

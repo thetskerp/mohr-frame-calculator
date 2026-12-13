@@ -349,12 +349,22 @@ pub mod ffi {
         fn document_force_method_rods(document: &Document) -> Vec<RodDto>;
         fn document_force_method_point_loads(document: &Document) -> Vec<PointLoadDto>;
         fn document_force_method_units(document: &Document) -> Vec<String>;
+        fn document_force_method_redundants(document: &Document) -> Vec<f64>;
         fn document_force_method_curve(
             document: &Document,
             stage: u8,
             unit_case: u32,
             field: u8,
         ) -> Vec<CurvePointDto>;
+        fn document_force_method_ordinate(
+            document: &Document,
+            stage: u8,
+            unit_case: u32,
+            field: u8,
+            rod_index: u32,
+            t: f64,
+            side: u8,
+        ) -> Result<f64>;
         fn document_force_method_reactions(
             document: &Document,
             stage: u8,
@@ -1706,6 +1716,13 @@ fn document_force_method_units(document: &Document) -> Vec<String> {
         })
 }
 
+fn document_force_method_redundants(document: &Document) -> Vec<f64> {
+    document
+        .force_method_result
+        .as_ref()
+        .map_or_else(Vec::new, |result| result.redundants.clone())
+}
+
 fn force_method_case(
     result: &ForceMethodResult,
     stage: u8,
@@ -1719,6 +1736,36 @@ fn force_method_case(
     }
 }
 
+fn force_method_display_case(
+    result: &ForceMethodResult,
+    stage: u8,
+    unit_case: u32,
+) -> Option<(std::borrow::Cow<'_, crate::fem::LoadCaseResult>, f64)> {
+    use std::borrow::Cow;
+    let index = unit_case as usize;
+    match stage {
+        0..=2 => force_method_case(result, stage, unit_case).map(|case| (Cow::Borrowed(case), 1.0)),
+        3 => Some((
+            Cow::Borrowed(result.unit_cases.get(index)?),
+            *result.redundants.get(index)?,
+        )),
+        4 if index == 0 => Some((Cow::Borrowed(&result.primary_actual), 1.0)),
+        4 if index == result.unit_cases.len() => Some((Cow::Borrowed(&result.final_case), 1.0)),
+        4 if index < result.unit_cases.len() => Some((
+            Cow::Owned(
+                force_method::combine_cases(
+                    &result.primary_actual,
+                    &result.unit_cases[..index],
+                    &result.redundants[..index],
+                )
+                .ok()?,
+            ),
+            1.0,
+        )),
+        _ => None,
+    }
+}
+
 fn document_force_method_curve(
     document: &Document,
     stage: u8,
@@ -1728,14 +1775,14 @@ fn document_force_method_curve(
     let Some(result) = &document.force_method_result else {
         return Vec::new();
     };
-    let Some(case) = force_method_case(result, stage, unit_case) else {
+    let Some((case, multiplier)) = force_method_display_case(result, stage, unit_case) else {
         return Vec::new();
     };
     let mut curve = case
         .members
         .iter()
         .enumerate()
-        .filter(|(index, _)| stage == 2 || !result.cut_members.contains(index))
+        .filter(|(index, _)| stage >= 2 || !result.cut_members.contains(index))
         .flat_map(|(index, member)| {
             let reversed = result
                 .primary_model
@@ -1763,7 +1810,7 @@ fn document_force_method_curve(
                     x
                 };
                 let section = member.at(sample_x);
-                let (rod_index, diagram_t) = if stage == 2 {
+                let (rod_index, diagram_t) = if stage >= 2 {
                     result
                         .section_cuts
                         .iter()
@@ -1783,11 +1830,12 @@ fn document_force_method_curve(
                 ffi::CurvePointDto {
                     rod_index: rod_index as u32,
                     t: diagram_t,
-                    value: match field {
-                        1 => section.n,
-                        2 => section.q,
-                        _ => section.m,
-                    },
+                    value: multiplier
+                        * match field {
+                            1 => section.n,
+                            2 => section.q,
+                            _ => section.m,
+                        },
                 }
             })
         })
@@ -1796,6 +1844,73 @@ fn document_force_method_curve(
         a.rod_index.cmp(&b.rod_index).then(a.t.total_cmp(&b.t))
     });
     curve
+}
+
+fn document_force_method_ordinate(
+    document: &Document,
+    stage: u8,
+    unit_case: u32,
+    field: u8,
+    rod_index: u32,
+    t: f64,
+    side: u8,
+) -> Result<f64, String> {
+    let result = document
+        .force_method_result
+        .as_ref()
+        .ok_or("Расчёт методом сил ещё не выполнен")?;
+    let (case, multiplier) = force_method_display_case(result, stage, unit_case)
+        .ok_or("Запрошенная система метода сил не найдена")?;
+    if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+        return Err("Положение сечения должно быть от 0 до 1".into());
+    }
+    if side > 1 {
+        return Err("Неизвестная сторона сечения".into());
+    }
+    let mut index = rod_index as usize;
+    let mut local_t = t;
+    if let Some(cut) = result
+        .section_cuts
+        .iter()
+        .find(|cut| cut.rod_index == index)
+    {
+        if t < cut.position - 1e-10 || ((t - cut.position).abs() <= 1e-10 && side == 0) {
+            index = cut.left_rod;
+            local_t = (t / cut.position).clamp(0.0, 1.0);
+        } else {
+            index = cut.right_rod;
+            local_t = ((t - cut.position) / (1.0 - cut.position)).clamp(0.0, 1.0);
+        }
+    }
+    let member = case.members.get(index).ok_or("Стержень не найден")?;
+    let rod = result
+        .primary_model
+        .rods
+        .get(index)
+        .ok_or("Стержень не найден")?;
+    let reversed = result.primary_model.local_axis_starts_at_end(rod)?;
+    let mut x = member.length * if reversed { 1.0 - local_t } else { local_t };
+    let has_point_load = result
+        .primary_actual
+        .members
+        .get(index)
+        .is_some_and(|primary| {
+            primary
+                .point_loads_local
+                .iter()
+                .any(|load| member.length > 0.0 && (load.xi - x / member.length).abs() < 1e-10)
+        });
+    if member.length > 0.0 && has_point_load {
+        let direction = (if side == 0 { -1.0 } else { 1.0 }) * (if reversed { -1.0 } else { 1.0 });
+        x = (x + direction * member.length * 1e-8).clamp(0.0, member.length);
+    }
+    let section = member.at(x);
+    Ok(multiplier
+        * match field {
+            1 => section.n,
+            2 => section.q,
+            _ => section.m,
+        })
 }
 
 fn document_force_method_reactions(
@@ -3386,7 +3501,7 @@ mod tests {
         document_set_fem_node(&mut document, 0, 1, 90.0, 0.0, 0.0, 0.0).unwrap();
         document_set_fem_node(&mut document, 1, 1, 90.0, 0.0, 0.0, 0.0).unwrap();
         document_set_fem_rod(&mut document, 0, 0.0, -2.0, 800.0, 120.0).unwrap();
-        document_add_point_load(&mut document, 0, 0.75, 0.0, -1.0, 0.0).unwrap();
+        document_add_point_load(&mut document, 0, 0.75, 0.0, -1.0, 2.0).unwrap();
         document_solve_force_method(
             &mut document,
             vec![],
@@ -3412,6 +3527,51 @@ mod tests {
         assert_eq!(loads.len(), 1);
         assert_eq!(loads[0].rod, 1);
         assert!((loads[0].xi - (0.75 - 0.35) / 0.65).abs() < 1e-12);
+        let left = document_force_method_ordinate(&document, 2, 0, 0, 0, 0.75, 0).unwrap();
+        let right = document_force_method_ordinate(&document, 2, 0, 0, 0, 0.75, 1).unwrap();
+        assert!((left - right).abs() > 1.0);
+        let redundants = document_force_method_redundants(&document);
+        for t in [0.0, 0.2, 0.35, 0.6, 0.75, 1.0] {
+            for side in [0, 1] {
+                let sum = document_force_method_ordinate(
+                    &document,
+                    4,
+                    redundants.len() as u32,
+                    0,
+                    0,
+                    t,
+                    side,
+                )
+                .unwrap();
+                let final_value =
+                    document_force_method_ordinate(&document, 2, 0, 0, 0, t, side).unwrap();
+                assert!((sum - final_value).abs() < 1e-10);
+                for (index, redundant) in redundants.iter().enumerate() {
+                    let unit =
+                        document_force_method_ordinate(&document, 1, index as u32, 0, 0, t, side)
+                            .unwrap();
+                    let contribution =
+                        document_force_method_ordinate(&document, 3, index as u32, 0, 0, t, side)
+                            .unwrap();
+                    assert!((contribution - redundant * unit).abs() < 1e-10);
+                    let before =
+                        document_force_method_ordinate(&document, 4, index as u32, 0, 0, t, side)
+                            .unwrap();
+                    let after = document_force_method_ordinate(
+                        &document,
+                        4,
+                        index as u32 + 1,
+                        0,
+                        0,
+                        t,
+                        side,
+                    )
+                    .unwrap();
+                    assert!((after - before - contribution).abs() < 1e-8,
+                        "t={t} side={side} index={index} before={before} contribution={contribution} after={after}");
+                }
+            }
+        }
     }
 
     #[test]
