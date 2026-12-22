@@ -23,6 +23,8 @@ private:
   void resizePoints(int count);
   void resizeRods(int count);
   void resizeLoads(int count);
+  void removePointRow(int row);
+  void removeRodRow(int row, bool confirm = true);
   void updateRodSelectors();
   void updateLoadSelectors();
   void updateGeneratedName(int row);
@@ -41,6 +43,8 @@ private:
   QLabel *message_ = nullptr;
   FrameView *preview_ = nullptr;
   QVector<bool> generatedNames_;
+  QVector<int> originalPointIndices_;
+  QVector<int> originalRodIndices_;
   int originalPointCount_ = 0;
   int originalRodCount_ = 0;
   int originalLoadCount_ = 0;

@@ -68,6 +68,21 @@ pub struct IntegratedProductPart {
 }
 
 impl PiecewiseMemberForces {
+    /// Exact signed area under one member-force diagram.
+    pub fn integrate_quantity(&self, quantity: ForceQuantity) -> f64 {
+        self.intervals
+            .iter()
+            .map(|interval| {
+                let polynomial = interval.polynomial(quantity);
+                let start = interval.start;
+                let width = interval.end - start;
+                polynomial.at(start) * width
+                    + (polynomial.c[1] + 2.0 * polynomial.c[2] * start) * width * width / 2.0
+                    + polynomial.c[2] * width * width * width / 3.0
+            })
+            .sum()
+    }
+
     pub fn from_member(member: &MemberResult) -> Result<Self, String> {
         if !member.length.is_finite() || member.length <= 0.0 {
             return Err("Длина стержня должна быть положительной и конечной".into());

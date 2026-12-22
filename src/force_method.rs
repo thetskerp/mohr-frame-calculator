@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     fem::{FemProject, LoadCaseResult, SupportKind, UnitSelection},
     piecewise::{ForceQuantity, PiecewiseMemberForces},
-    Node, StructuralModel,
+    Node, StructuralModel, SupportDirection, ThermalExpansion,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,7 +36,7 @@ pub struct SectionCut {
     pub position: f64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(from = "ForceMethodRequestCompat")]
 pub struct ForceMethodRequest {
     pub support_releases: Vec<SupportRelease>,
@@ -49,6 +49,33 @@ pub struct ForceMethodRequest {
     pub check_symmetry: bool,
     /// Include N·n/EA when all EA values are known numerically.
     pub include_axial: bool,
+    #[serde(default = "default_force_effect")]
+    pub include_force: bool,
+    #[serde(default)]
+    pub include_thermal: bool,
+    #[serde(default)]
+    pub include_kinematic: bool,
+}
+
+fn default_force_effect() -> bool {
+    true
+}
+
+impl Default for ForceMethodRequest {
+    fn default() -> Self {
+        Self {
+            support_releases: Vec::new(),
+            hinge_cuts: Vec::new(),
+            member_cuts: Vec::new(),
+            section_cuts: Vec::new(),
+            educational_rounding: false,
+            check_symmetry: false,
+            include_axial: false,
+            include_force: true,
+            include_thermal: false,
+            include_kinematic: false,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -63,6 +90,10 @@ struct ForceMethodRequestCompat {
     educational_rounding: bool,
     check_symmetry: bool,
     include_axial: bool,
+    #[serde(default = "default_force_effect")]
+    include_force: bool,
+    include_thermal: bool,
+    include_kinematic: bool,
 }
 
 impl From<ForceMethodRequestCompat> for ForceMethodRequest {
@@ -80,6 +111,9 @@ impl From<ForceMethodRequestCompat> for ForceMethodRequest {
             educational_rounding: legacy.educational_rounding,
             check_symmetry: legacy.check_symmetry,
             include_axial: legacy.include_axial,
+            include_force: legacy.include_force,
+            include_thermal: legacy.include_thermal,
+            include_kinematic: legacy.include_kinematic,
         }
     }
 }
@@ -132,6 +166,32 @@ pub struct FlexibilityPart {
 }
 
 #[derive(Debug, Clone)]
+pub struct ThermalForceTerm {
+    pub rod_id: String,
+    pub removed_member: bool,
+    pub upper_or_left: f64,
+    pub lower_or_right: f64,
+    pub section_height: f64,
+    pub moment_area: f64,
+    pub normal_area: f64,
+    pub bending: f64,
+    pub axial: f64,
+    /// Numeric value, or coefficient at the common symbolic α₀.
+    pub contribution: f64,
+    pub symbolic_alpha: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct KinematicForceTerm {
+    pub node_id: String,
+    pub direction: SupportDirection,
+    pub normal_deg: f64,
+    pub displacement: f64,
+    pub unit_reaction: f64,
+    pub contribution: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct CanonicalEquation {
     pub coefficients: Vec<f64>,
     pub free_term: f64,
@@ -151,6 +211,27 @@ pub struct ForceMethodResult {
     /// Full-precision coefficients used to audit the solved system.
     pub raw_matrix: Vec<Vec<f64>>,
     pub raw_free_terms: Vec<f64>,
+    pub raw_force_terms: Vec<f64>,
+    pub raw_thermal_terms: Vec<f64>,
+    pub raw_kinematic_terms: Vec<f64>,
+    /// Coefficients at α₀; kept separate from numeric loads.
+    pub raw_symbolic_thermal_terms: Vec<f64>,
+    pub recorded_thermal_terms: Vec<f64>,
+    pub recorded_kinematic_terms: Vec<f64>,
+    pub recorded_symbolic_thermal_terms: Vec<f64>,
+    pub thermal_terms: Vec<Vec<ThermalForceTerm>>,
+    pub kinematic_terms: Vec<Vec<KinematicForceTerm>>,
+    pub symbolic_redundants: Vec<f64>,
+    pub thermal_redundants: Vec<f64>,
+    pub kinematic_redundants: Vec<f64>,
+    pub symbolic_case: Option<LoadCaseResult>,
+    /// Coefficients at the common EI base for analytical stiffnesses.
+    pub stiffness_redundants: Vec<f64>,
+    pub stiffness_case: Option<LoadCaseResult>,
+    pub thermal_rhs_scale: f64,
+    pub kinematic_rhs_scale: f64,
+    pub symbolic_rhs_scale: f64,
+    pub canonical_rhs_scale: f64,
     /// Terms for each δᵢⱼ, followed by δᵢP in the final column.
     pub terms: Vec<Vec<Vec<FlexibilityTerm>>>,
     pub equations: Vec<CanonicalEquation>,
@@ -159,6 +240,11 @@ pub struct ForceMethodResult {
     pub original_redundancy: usize,
     pub symmetry: Option<SymmetryCheck>,
     pub used_axial: bool,
+    pub included_force: bool,
+    pub included_thermal: bool,
+    pub included_kinematic: bool,
+    pub symbolic_ei: bool,
+    pub symbolic_ei_base: String,
     pub educational_rounding: bool,
     /// Canonical equations and recorded terms are multiplied by this common
     /// positive stiffness. X is invariant; the scale keeps classroom numbers
@@ -175,6 +261,9 @@ pub struct ForceMethodChecks {
     pub force_balance_x: f64,
     pub force_balance_y: f64,
     pub moment_balance: f64,
+    /// Equilibrium of the separate coefficient cases, with zero applied loads.
+    pub stiffness_balance: Option<[f64; 3]>,
+    pub symbolic_balance: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,10 +274,7 @@ pub struct SymmetryCheck {
 
 impl ForceMethodResult {
     pub fn max_compatibility_residual(&self) -> f64 {
-        self.equations
-            .iter()
-            .map(|equation| equation.residual.abs())
-            .fold(0.0, f64::max)
+        self.checks.compatibility_error
     }
 }
 
@@ -223,23 +309,21 @@ pub fn calculate(
     input: &FemProject,
     request: &ForceMethodRequest,
 ) -> Result<ForceMethodResult, String> {
+    calculate_with_expansion(model, input, request, ThermalExpansion::Symbolic)
+}
+
+pub fn calculate_with_expansion(
+    model: &StructuralModel,
+    input: &FemProject,
+    request: &ForceMethodRequest,
+    expansion: ThermalExpansion,
+) -> Result<ForceMethodResult, String> {
     model.validate()?;
     if !input.is_aligned(model) {
         return Err("Перед методом сил обновите модель МКЭ после изменения геометрии".into());
     }
-    if model.rods.iter().any(|rod| {
-        rod.temperature.is_some_and(|load| {
-            load.upper_or_left.abs() > 1e-12 || load.lower_or_right.abs() > 1e-12
-        })
-    }) {
-        return Err("Метод сил пока не учитывает температурные воздействия в свободных членах канонических уравнений".into());
-    }
-    if model
-        .supports
-        .iter()
-        .any(|support| support.displacement.abs() > 1e-12)
-    {
-        return Err("Метод сил пока не учитывает заданные смещения и повороты опор в свободных членах канонических уравнений".into());
+    if !request.include_force && !request.include_thermal && !request.include_kinematic {
+        return Err("Выберите хотя бы одно воздействие для метода сил".into());
     }
     let redundancy = redundancy_count(model, input)?;
     if redundancy <= 0 {
@@ -273,6 +357,18 @@ pub fn calculate(
         y: false,
         rotation: false,
     };
+    if !request.include_force {
+        for node in &mut primary_input.nodes {
+            node.fx = 0.0;
+            node.fy = 0.0;
+            node.mz = 0.0;
+        }
+        for member in &mut primary_input.members {
+            member.qx = 0.0;
+            member.qy = 0.0;
+            member.point_loads.clear();
+        }
+    }
     let mut actions = Vec::new();
     let mut used_support_nodes = HashSet::new();
     for release in &request.support_releases {
@@ -511,13 +607,6 @@ pub fn calculate(
                 cut.rod_id
             ));
         }
-        let rod = &model.rods[index];
-        if rod.release_start_moment || rod.release_end_moment {
-            return Err(format!(
-                "Стержень {}: полный разрез сейчас доступен только без концевых шарниров",
-                cut.rod_id
-            ));
-        }
         if input.members[index]
             .point_loads
             .iter()
@@ -688,7 +777,7 @@ pub fn calculate(
     }
     let symmetry = request
         .check_symmetry
-        .then(|| check_symmetry(model, input, request.include_axial));
+        .then(|| check_symmetry_selected(model, input, request, expansion));
     let (stiffness_model, stiffness_input) = if section_cuts.is_empty() {
         (model, input)
     } else {
@@ -819,8 +908,90 @@ pub fn calculate(
             }
         }
     }
+    let raw_force_terms = raw_free_terms.clone();
+    let thermal_terms = if request.include_thermal {
+        unit_cases
+            .iter()
+            .zip(&actions)
+            .map(|(case, action)| {
+                thermal_force_terms(&primary_model, case, action, &cut_members, expansion)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![Vec::new(); count]
+    };
+    let kinematic_terms = if request.include_kinematic {
+        unit_cases
+            .iter()
+            .zip(&actions)
+            .map(|(case, action)| kinematic_force_terms(model, case, action))
+            .collect::<Vec<_>>()
+    } else {
+        vec![Vec::new(); count]
+    };
+    let raw_thermal_terms = thermal_terms
+        .iter()
+        .map(|row| {
+            row.iter()
+                .filter(|term| !term.symbolic_alpha)
+                .map(|term| term.contribution)
+                .sum()
+        })
+        .collect::<Vec<f64>>();
+    let raw_symbolic_thermal_terms = thermal_terms
+        .iter()
+        .map(|row| {
+            row.iter()
+                .filter(|term| term.symbolic_alpha)
+                .map(|term| term.contribution)
+                .sum()
+        })
+        .collect::<Vec<f64>>();
+    let raw_kinematic_terms = kinematic_terms
+        .iter()
+        .map(|row| row.iter().map(|term| term.contribution).sum())
+        .collect::<Vec<f64>>();
+    let thermal_pieces = thermal_terms
+        .iter()
+        .map(|row| {
+            row.iter()
+                .filter(|term| !term.symbolic_alpha)
+                .map(|term| term.contribution)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let symbolic_pieces = thermal_terms
+        .iter()
+        .map(|row| {
+            row.iter()
+                .filter(|term| term.symbolic_alpha)
+                .map(|term| term.contribution)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let kinematic_pieces = kinematic_terms
+        .iter()
+        .map(|row| row.iter().map(|term| term.contribution).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let symbolic_ei = stiffness_model
+        .rods
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !cut_members.contains(index))
+        .all(|(index, _)| {
+            effective_ei(stiffness_model, stiffness_input, index).is_ok_and(|(_, numeric)| !numeric)
+        });
+    let symbolic_ei_base = if !symbolic_ei {
+        String::new()
+    } else if full_analytical {
+        "E₀I₀".into()
+    } else if shared_symbolic_e {
+        "E₀".into()
+    } else {
+        "EI₀".into()
+    };
     let mut matrix = raw_matrix.clone();
-    let mut free_terms = raw_free_terms.clone();
+    let mut free_terms = raw_force_terms.clone();
     if request.educational_rounding {
         for row in 0..count {
             for col in 0..=count {
@@ -837,19 +1008,111 @@ pub fn calculate(
             }
         }
     }
-    let redundants = solve_canonical(&matrix, &free_terms, request.educational_rounding)?;
+    let force_redundants = solve_canonical(&matrix, &free_terms, request.educational_rounding)?;
+    let (thermal_redundants, thermal_rhs_scale, recorded_thermal_terms) = solve_effect_channel(
+        &matrix,
+        &raw_thermal_terms,
+        &thermal_pieces,
+        request.educational_rounding,
+        flexibility_scale,
+    )?;
+    let (kinematic_redundants, kinematic_rhs_scale, recorded_kinematic_terms) =
+        solve_effect_channel(
+            &matrix,
+            &raw_kinematic_terms,
+            &kinematic_pieces,
+            request.educational_rounding,
+            flexibility_scale,
+        )?;
+    let (symbolic_redundants, symbolic_rhs_scale, recorded_symbolic_thermal_terms) =
+        solve_effect_channel(
+            &matrix,
+            &raw_symbolic_thermal_terms,
+            &symbolic_pieces,
+            request.educational_rounding,
+            flexibility_scale,
+        )?;
+    let stiffness_redundants = if symbolic_ei {
+        thermal_redundants
+            .iter()
+            .zip(&kinematic_redundants)
+            .map(|(thermal, kinematic)| thermal + kinematic)
+            .collect::<Vec<_>>()
+    } else {
+        vec![0.0; count]
+    };
+    let has_numeric_effect = raw_thermal_terms
+        .iter()
+        .chain(&raw_kinematic_terms)
+        .any(|value| *value != 0.0);
+    let (redundants, canonical_rhs_scale, canonical_free_terms) =
+        if symbolic_ei || !has_numeric_effect {
+            (force_redundants, 1.0, free_terms.clone())
+        } else {
+            let combined = (0..count)
+                .map(|row| {
+                    (if request.educational_rounding {
+                        free_terms[row] / flexibility_scale
+                    } else {
+                        raw_force_terms[row]
+                    }) + raw_thermal_terms[row]
+                        + raw_kinematic_terms[row]
+                })
+                .collect::<Vec<_>>();
+            let pieces = (0..count)
+                .map(|row| {
+                    let mut row_pieces = vec![if request.educational_rounding {
+                        free_terms[row] / flexibility_scale
+                    } else {
+                        raw_force_terms[row]
+                    }];
+                    row_pieces.extend(&thermal_pieces[row]);
+                    row_pieces.extend(&kinematic_pieces[row]);
+                    row_pieces
+                })
+                .collect::<Vec<_>>();
+            solve_effect_channel(
+                &matrix,
+                &combined,
+                &pieces,
+                request.educational_rounding,
+                flexibility_scale,
+            )?
+        };
+    if !symbolic_ei && has_numeric_effect {
+        for row in 0..count {
+            raw_free_terms[row] += raw_thermal_terms[row] + raw_kinematic_terms[row];
+        }
+        free_terms[..count].copy_from_slice(&canonical_free_terms[..count]);
+    }
     let mut final_case = combine_cases(&primary_actual, &unit_cases, &redundants)?;
-    for (action, redundant) in actions.iter().zip(&redundants) {
-        if let Some(rod) = action.cut_rod {
-            final_case.members[rod].end_forces = [-redundant, 0.0, 0.0, *redundant, 0.0, 0.0];
+    let coefficient_case = |values: &[f64]| -> Result<Option<LoadCaseResult>, String> {
+        if values.iter().all(|value| *value == 0.0) {
+            return Ok(None);
         }
-        if let Some(node) = action.support_node {
-            for force in &action.applied {
-                final_case.reactions[node][0] += redundant * force.fx;
-                final_case.reactions[node][1] += redundant * force.fy;
-                final_case.reactions[node][2] += redundant * force.mz;
-            }
+        let mut zero = primary_actual.clone();
+        for member in &mut zero.members {
+            member.end_forces = [0.0; 6];
+            member.qx_local = 0.0;
+            member.qy_local = 0.0;
+            member.point_loads_local.clear();
         }
+        for reaction in &mut zero.reactions {
+            *reaction = [0.0; 3];
+        }
+        for displacement in &mut zero.displacements {
+            *displacement = [0.0; 3];
+        }
+        Ok(Some(combine_cases(&zero, &unit_cases, values)?))
+    };
+    let mut symbolic_case = coefficient_case(&symbolic_redundants)?;
+    let mut stiffness_case = coefficient_case(&stiffness_redundants)?;
+    restore_released(&mut final_case, &actions, &redundants);
+    if let Some(case) = &mut symbolic_case {
+        restore_released(case, &actions, &symbolic_redundants);
+    }
+    if let Some(case) = &mut stiffness_case {
+        restore_released(case, &actions, &stiffness_redundants);
     }
     let equations = (0..count)
         .map(|row| {
@@ -874,9 +1137,68 @@ pub fn calculate(
     let compatibility_error = equations
         .iter()
         .map(|equation| equation.residual.abs())
+        .chain(
+            (0..count)
+                .map(|row| {
+                    raw_symbolic_thermal_terms[row]
+                        + raw_matrix[row]
+                            .iter()
+                            .zip(&symbolic_redundants)
+                            .map(|(delta, x)| delta * x)
+                            .sum::<f64>()
+                })
+                .map(f64::abs),
+        )
+        .chain(
+            (0..count)
+                .map(|row| {
+                    if symbolic_ei {
+                        raw_thermal_terms[row]
+                            + raw_kinematic_terms[row]
+                            + raw_matrix[row]
+                                .iter()
+                                .zip(&stiffness_redundants)
+                                .map(|(delta, x)| delta * x)
+                                .sum::<f64>()
+                    } else {
+                        0.0
+                    }
+                })
+                .map(f64::abs),
+        )
         .fold(0.0, f64::max);
+    let mut equilibrium_input = input.clone();
+    if !request.include_force {
+        for node in &mut equilibrium_input.nodes {
+            node.fx = 0.0;
+            node.fy = 0.0;
+            node.mz = 0.0;
+        }
+        for member in &mut equilibrium_input.members {
+            member.qx = 0.0;
+            member.qy = 0.0;
+            member.point_loads.clear();
+        }
+    }
     let [force_balance_x, force_balance_y, moment_balance] =
-        global_equilibrium(model, input, &final_case);
+        global_equilibrium(model, &equilibrium_input, &final_case);
+    let mut zero_input = equilibrium_input.clone();
+    for node in &mut zero_input.nodes {
+        node.fx = 0.0;
+        node.fy = 0.0;
+        node.mz = 0.0;
+    }
+    for member in &mut zero_input.members {
+        member.qx = 0.0;
+        member.qy = 0.0;
+        member.point_loads.clear();
+    }
+    let stiffness_balance = stiffness_case
+        .as_ref()
+        .map(|case| global_equilibrium(model, &zero_input, case));
+    let symbolic_balance = symbolic_case
+        .as_ref()
+        .map(|case| global_equilibrium(model, &zero_input, case));
     Ok(ForceMethodResult {
         primary_model,
         primary_input,
@@ -887,6 +1209,25 @@ pub fn calculate(
         unit_cases,
         raw_matrix,
         raw_free_terms,
+        raw_force_terms,
+        raw_thermal_terms,
+        raw_kinematic_terms,
+        raw_symbolic_thermal_terms,
+        recorded_thermal_terms,
+        recorded_kinematic_terms,
+        recorded_symbolic_thermal_terms,
+        thermal_terms,
+        kinematic_terms,
+        symbolic_redundants,
+        thermal_redundants,
+        kinematic_redundants,
+        symbolic_case,
+        stiffness_redundants,
+        stiffness_case,
+        thermal_rhs_scale,
+        kinematic_rhs_scale,
+        symbolic_rhs_scale,
+        canonical_rhs_scale,
         terms,
         equations,
         redundants,
@@ -894,6 +1235,11 @@ pub fn calculate(
         original_redundancy: redundancy as usize,
         symmetry,
         used_axial: request.include_axial,
+        included_force: request.include_force,
+        included_thermal: request.include_thermal,
+        included_kinematic: request.include_kinematic,
+        symbolic_ei,
+        symbolic_ei_base,
         educational_rounding: request.educational_rounding,
         flexibility_scale,
         checks: ForceMethodChecks {
@@ -902,8 +1248,25 @@ pub fn calculate(
             force_balance_x,
             force_balance_y,
             moment_balance,
+            stiffness_balance,
+            symbolic_balance,
         },
     })
+}
+
+fn restore_released(case: &mut LoadCaseResult, actions: &[ReleasedAction], values: &[f64]) {
+    for (action, redundant) in actions.iter().zip(values) {
+        if let Some(rod) = action.cut_rod {
+            case.members[rod].end_forces = [-redundant, 0.0, 0.0, *redundant, 0.0, 0.0];
+        }
+        if let Some(node) = action.support_node {
+            for force in &action.applied {
+                case.reactions[node][0] += redundant * force.fx;
+                case.reactions[node][1] += redundant * force.fy;
+                case.reactions[node][2] += redundant * force.mz;
+            }
+        }
+    }
 }
 
 fn global_equilibrium(
@@ -1122,6 +1485,165 @@ fn stiffnesses(
 
 fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
+}
+
+fn solve_effect_channel(
+    matrix: &[Vec<f64>],
+    raw_terms: &[f64],
+    pieces: &[Vec<f64>],
+    educational: bool,
+    flexibility_scale: f64,
+) -> Result<(Vec<f64>, f64, Vec<f64>), String> {
+    if raw_terms.iter().all(|value| *value == 0.0) {
+        return Ok((vec![0.0; raw_terms.len()], 1.0, vec![0.0; raw_terms.len()]));
+    }
+    let scaled = raw_terms
+        .iter()
+        .map(|value| value * if educational { flexibility_scale } else { 1.0 })
+        .collect::<Vec<_>>();
+    let preliminary = solve_canonical(matrix, &scaled, false)?;
+    let max_unknown = preliminary
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0, f64::max);
+    let rhs_scale = if educational && max_unknown > 0.0 && max_unknown < 10.0 {
+        10_f64.powf((10.0 / max_unknown).log10().ceil().clamp(0.0, 24.0))
+    } else {
+        1.0
+    };
+    let free = scaled
+        .iter()
+        .enumerate()
+        .map(|(row, value)| {
+            if educational {
+                pieces[row].iter().fold(0.0, |sum, piece| {
+                    round2(sum + round2(piece * flexibility_scale * rhs_scale))
+                })
+            } else {
+                value * rhs_scale
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut result = solve_canonical(matrix, &free, educational)?;
+    for value in &mut result {
+        *value /= rhs_scale;
+    }
+    Ok((result, rhs_scale, free))
+}
+
+fn thermal_force_terms(
+    model: &StructuralModel,
+    case: &LoadCaseResult,
+    action: &ReleasedAction,
+    cut_members: &[usize],
+    expansion: ThermalExpansion,
+) -> Result<Vec<ThermalForceTerm>, String> {
+    let mut terms = Vec::new();
+    for (index, rod) in model.rods.iter().enumerate() {
+        let Some(temperature) = rod.temperature else {
+            continue;
+        };
+        if temperature.upper_or_left.abs() <= 1e-12 && temperature.lower_or_right.abs() <= 1e-12 {
+            continue;
+        }
+        let start = model.nodes[rod.start_node].position;
+        let end = model.nodes[rod.end_node].position;
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let removed_member = cut_members.contains(&index);
+        let (moment_area, normal_area) = if removed_member {
+            if action.cut_rod != Some(index) {
+                continue;
+            }
+            // The removed two-hinge member has no mechanical elongation in
+            // this primary system. Its free thermal elongation enters the
+            // compatibility equation for its own axial replacement action.
+            (0.0, dx.hypot(dy))
+        } else {
+            let diagram = PiecewiseMemberForces::from_member(&case.members[index])?;
+            // The heated fibre is specified in physical upper/left coordinates.
+            // A FEM moment changes sign when the member endpoints are reversed.
+            let physical_axis_sign = if dx.abs() >= dy.abs() {
+                dx.signum()
+            } else {
+                dy.signum()
+            };
+            (
+                diagram.integrate_quantity(ForceQuantity::Moment) * physical_axis_sign,
+                diagram.integrate_quantity(ForceQuantity::Normal),
+            )
+        };
+        let bending = temperature.hotter_side_sign() * temperature.difference()
+            / rod.section_height
+            * moment_area;
+        let axial = temperature.mean() * normal_area;
+        let alpha = model.thermal_value(rod, expansion)?;
+        let coefficient = if alpha.numeric {
+            (bending + axial)
+                * alpha
+                    .numeric_value()
+                    .ok_or("Численный коэффициент α некорректен")?
+        } else {
+            (bending + axial) * alpha.symbolic_factor
+        };
+        terms.push(ThermalForceTerm {
+            rod_id: rod.id.clone(),
+            removed_member,
+            upper_or_left: temperature.upper_or_left,
+            lower_or_right: temperature.lower_or_right,
+            section_height: rod.section_height,
+            moment_area,
+            normal_area,
+            bending,
+            axial,
+            contribution: coefficient,
+            symbolic_alpha: !alpha.numeric,
+        });
+    }
+    Ok(terms)
+}
+
+fn kinematic_force_terms(
+    model: &StructuralModel,
+    case: &LoadCaseResult,
+    action: &ReleasedAction,
+) -> Vec<KinematicForceTerm> {
+    model
+        .supports
+        .iter()
+        .filter(|support| support.displacement.abs() > 1e-12)
+        .map(|support| {
+            let angle = support.normal_deg.to_radians();
+            let project = |values: [f64; 3]| match support.direction {
+                SupportDirection::Horizontal => values[0],
+                SupportDirection::Vertical => values[1],
+                SupportDirection::Rotation => values[2],
+                SupportDirection::Normal => values[0] * angle.cos() + values[1] * angle.sin(),
+            };
+            let reaction = project(case.reactions[support.node]);
+            // A released restraint is absent from the primary FEM result. Its
+            // generalized reaction is the chosen replacement unit action.
+            let applied = if action.support_node == Some(support.node) {
+                action
+                    .applied
+                    .iter()
+                    .filter(|force| force.node == support.node)
+                    .map(|force| project([force.fx, force.fy, force.mz]))
+                    .sum::<f64>()
+            } else {
+                0.0
+            };
+            let unit_reaction = reaction + applied;
+            KinematicForceTerm {
+                node_id: model.nodes[support.node].id.clone(),
+                direction: support.direction,
+                normal_deg: support.normal_deg,
+                displacement: support.displacement,
+                unit_reaction,
+                contribution: -unit_reaction * support.displacement,
+            }
+        })
+        .collect()
 }
 
 fn round_flexibility_term(term: &mut FlexibilityTerm, scale: f64) {
@@ -1385,6 +1907,134 @@ fn check_symmetry(
     }
 }
 
+fn check_symmetry_selected(
+    model: &StructuralModel,
+    input: &FemProject,
+    request: &ForceMethodRequest,
+    expansion: ThermalExpansion,
+) -> SymmetryCheck {
+    let mut selected_input = input.clone();
+    if !request.include_force {
+        for node in &mut selected_input.nodes {
+            node.fx = 0.0;
+            node.fy = 0.0;
+            node.mz = 0.0;
+        }
+        for member in &mut selected_input.members {
+            member.qx = 0.0;
+            member.qy = 0.0;
+            member.point_loads.clear();
+        }
+    }
+    let base = check_symmetry(model, &selected_input, request.include_axial);
+    let min_x = model
+        .nodes
+        .iter()
+        .map(|node| node.position.x)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = model
+        .nodes
+        .iter()
+        .map(|node| node.position.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let axis = (min_x + max_x) / 2.0;
+    let mirror_node = |index: usize| {
+        let point = model.nodes[index].position;
+        model.nodes.iter().position(|node| {
+            (node.position.x - (2.0 * axis - point.x)).abs() < 1e-8
+                && (node.position.y - point.y).abs() < 1e-8
+        })
+    };
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-8 * a.abs().max(b.abs()).max(1.0);
+    let thermal = !request.include_thermal
+        || model.rods.iter().all(|rod| {
+            let (Some(a), Some(b)) = (mirror_node(rod.start_node), mirror_node(rod.end_node))
+            else {
+                return false;
+            };
+            model.rods.iter().any(|candidate| {
+                if !((candidate.start_node == a && candidate.end_node == b)
+                    || (candidate.start_node == b && candidate.end_node == a))
+                {
+                    return false;
+                }
+                let first = rod.temperature.unwrap_or_default();
+                let second = candidate.temperature.unwrap_or_default();
+                let vertical = (model.nodes[rod.start_node].position.x
+                    - model.nodes[rod.end_node].position.x)
+                    .abs()
+                    < 1e-9;
+                let temperatures_match = if vertical {
+                    close(first.upper_or_left, second.lower_or_right)
+                        && close(first.lower_or_right, second.upper_or_left)
+                } else {
+                    close(first.upper_or_left, second.upper_or_left)
+                        && close(first.lower_or_right, second.lower_or_right)
+                };
+                let alphas_match = model
+                    .thermal_value(rod, expansion)
+                    .ok()
+                    .zip(model.thermal_value(candidate, expansion).ok())
+                    .is_some_and(|(first, second)| {
+                        first.numeric == second.numeric
+                            && if first.numeric {
+                                first
+                                    .numeric_value()
+                                    .zip(second.numeric_value())
+                                    .is_some_and(|(a, b)| close(a, b))
+                            } else {
+                                close(first.symbolic_factor, second.symbolic_factor)
+                            }
+                    });
+                temperatures_match && alphas_match
+            })
+        });
+    let motion_vector = |node: usize| {
+        model
+            .supports
+            .iter()
+            .filter(|support| support.node == node)
+            .fold([0.0; 3], |mut value, support| {
+                match support.direction {
+                    SupportDirection::Horizontal => value[0] += support.displacement,
+                    SupportDirection::Vertical => value[1] += support.displacement,
+                    SupportDirection::Rotation => value[2] += support.displacement,
+                    SupportDirection::Normal => {
+                        value[0] += support.displacement * support.normal_deg.to_radians().cos();
+                        value[1] += support.displacement * support.normal_deg.to_radians().sin();
+                    }
+                }
+                value
+            })
+    };
+    let kinematic = !request.include_kinematic
+        || model.nodes.iter().enumerate().all(|(index, _)| {
+            let Some(mirror) = mirror_node(index) else {
+                return false;
+            };
+            let a = motion_vector(index);
+            let b = motion_vector(mirror);
+            close(a[0], -b[0]) && close(a[1], b[1]) && close(a[2], -b[2])
+        });
+    SymmetryCheck {
+        symmetric: base.symmetric && thermal && kinematic,
+        description: format!(
+            "{}; температура: {}; смещения опор: {}",
+            base.description,
+            if thermal {
+                "симметрично"
+            } else {
+                "несимметрично"
+            },
+            if kinematic {
+                "симметрично"
+            } else {
+                "несимметрично"
+            }
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1516,6 +2166,55 @@ mod tests {
         assert!(calculate(&model, &input, &request(0.5))
             .unwrap_err()
             .contains("совпадает с сосредоточенной нагрузкой"));
+    }
+
+    #[test]
+    fn full_section_cut_accepts_temperature_on_member() {
+        let mut model = StructuralModel {
+            nodes: [0.0, 4.0]
+                .into_iter()
+                .zip(["A", "B"])
+                .map(|(x, id)| Node {
+                    id: id.into(),
+                    position: Point { x, y: 0.0 },
+                })
+                .collect(),
+            rods: vec![Rod::blank("AB".into(), 0, 1)],
+            target_node: 1,
+            ..Default::default()
+        };
+        model.rods[0].temperature = Some(TemperatureLoad {
+            upper_or_left: 10.0,
+            lower_or_right: 0.0,
+        });
+        let mut input = FemProject::default();
+        input.reconcile(&model);
+        input.nodes[0].support = SupportKind::Fixed;
+        input.nodes[1].support = SupportKind::Fixed;
+        input.members[0].ea = 800.0;
+        input.members[0].ei = 120.0;
+        let result = calculate_with_expansion(
+            &model,
+            &input,
+            &ForceMethodRequest {
+                section_cuts: vec![SectionCut {
+                    rod_id: "AB".into(),
+                    position: 0.5,
+                }],
+                include_force: false,
+                include_thermal: true,
+                include_axial: true,
+                ..Default::default()
+            },
+            ThermalExpansion::Numeric(1.0e-5),
+        )
+        .unwrap();
+        assert_eq!(result.section_cuts.len(), 1);
+        assert_eq!(result.thermal_terms[0].len(), 2);
+        assert!(result
+            .raw_thermal_terms
+            .iter()
+            .any(|value| value.abs() > 0.0));
     }
 
     #[test]
@@ -1771,6 +2470,39 @@ mod tests {
             assert!(result.checks.force_balance_y.abs() < 1e-8);
             assert!(result.checks.moment_balance.abs() < 1e-8);
         }
+    }
+
+    #[test]
+    fn heated_double_hinged_member_can_be_replaced_without_ea() {
+        let (mut model, mut input) = cut_member_fixture();
+        model.rods[5].temperature = Some(TemperatureLoad {
+            upper_or_left: 20.0,
+            lower_or_right: 0.0,
+        });
+        let request = ForceMethodRequest {
+            member_cuts: vec!["R5".into()],
+            include_force: false,
+            include_thermal: true,
+            ..Default::default()
+        };
+        let original = calculate(&model, &input, &request).unwrap();
+        assert_eq!(original.thermal_terms[0].len(), 1);
+        assert!(original.thermal_terms[0][0].removed_member);
+        assert_eq!(original.thermal_terms[0][0].normal_area, 4.0);
+        assert_eq!(original.raw_symbolic_thermal_terms[0], 40.0);
+        assert!(original.symbolic_redundants[0] < 0.0);
+        assert!(original.max_compatibility_residual() < 1e-8);
+
+        model.rods[5].start_node = 4;
+        model.rods[5].end_node = 1;
+        input.reconcile(&model);
+        let reversed = calculate(&model, &input, &request).unwrap();
+        assert!((reversed.symbolic_redundants[0] - original.symbolic_redundants[0]).abs() < 1e-9);
+
+        let numeric =
+            calculate_with_expansion(&model, &input, &request, ThermalExpansion::Numeric(1.0e-5))
+                .unwrap();
+        assert!((numeric.raw_thermal_terms[0] - 4.0e-4).abs() < 1e-12);
     }
 
     #[test]
@@ -2220,6 +2952,49 @@ mod tests {
     }
 
     #[test]
+    fn optional_symmetry_uses_only_selected_effects() {
+        let (mut model, mut fem) = beam();
+        fem.nodes[0].support = SupportKind::Pin;
+        fem.nodes[2].support = SupportKind::Pin;
+        let request = ForceMethodRequest {
+            include_force: false,
+            include_thermal: true,
+            ..Default::default()
+        };
+        assert!(
+            check_symmetry_selected(&model, &fem, &request, ThermalExpansion::Symbolic).symmetric
+        );
+        model.rods[0].temperature = Some(TemperatureLoad {
+            upper_or_left: 10.0,
+            lower_or_right: 0.0,
+        });
+        assert!(
+            !check_symmetry_selected(&model, &fem, &request, ThermalExpansion::Symbolic).symmetric
+        );
+        model.rods[1].temperature = model.rods[0].temperature;
+        assert!(
+            check_symmetry_selected(&model, &fem, &request, ThermalExpansion::Symbolic).symmetric
+        );
+        let request = ForceMethodRequest {
+            include_force: false,
+            include_kinematic: true,
+            ..Default::default()
+        };
+        model.supports.push(SupportMotion {
+            node: 0,
+            direction: SupportDirection::Vertical,
+            normal_deg: 90.0,
+            displacement: 0.01,
+            unit_x_reaction: 0.0,
+            unit_y_reaction: 0.0,
+            unit_rotation_reaction: 0.0,
+        });
+        assert!(
+            !check_symmetry_selected(&model, &fem, &request, ThermalExpansion::Symbolic).symmetric
+        );
+    }
+
+    #[test]
     fn symmetry_check_matches_each_concentrated_load_once() {
         let (model, mut fem) = beam();
         fem.nodes[0].support = SupportKind::Pin;
@@ -2251,7 +3026,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_thermal_and_prescribed_support_movements_until_included() {
+    fn unselected_effects_do_not_change_force_solution() {
         let (mut model, fem) = beam();
         let request = ForceMethodRequest {
             support_releases: vec![SupportRelease {
@@ -2261,14 +3036,11 @@ mod tests {
             }],
             ..Default::default()
         };
+        let baseline = calculate(&model, &fem, &request).unwrap();
         model.rods[0].temperature = Some(TemperatureLoad {
             upper_or_left: 10.0,
             lower_or_right: 0.0,
         });
-        assert!(calculate(&model, &fem, &request)
-            .unwrap_err()
-            .contains("температурные"));
-        model.rods[0].temperature = None;
         model.supports.push(SupportMotion {
             node: 0,
             direction: SupportDirection::Vertical,
@@ -2278,9 +3050,253 @@ mod tests {
             unit_y_reaction: 0.0,
             unit_rotation_reaction: 0.0,
         });
-        assert!(calculate(&model, &fem, &request)
-            .unwrap_err()
-            .contains("смещения"));
+        let unchanged = calculate(&model, &fem, &request).unwrap();
+        assert!((unchanged.redundants[0] - baseline.redundants[0]).abs() < 1e-10);
+        assert!(unchanged.thermal_terms[0].is_empty());
+        assert!(unchanged.kinematic_terms[0].is_empty());
+    }
+
+    #[test]
+    fn released_support_motion_enters_compatibility() {
+        let (mut model, fem) = beam();
+        model.supports.push(SupportMotion {
+            node: 2,
+            direction: SupportDirection::Vertical,
+            normal_deg: 90.0,
+            displacement: 0.01,
+            unit_x_reaction: 0.0,
+            unit_y_reaction: 0.0,
+            unit_rotation_reaction: 0.0,
+        });
+        let result = calculate(
+            &model,
+            &fem,
+            &ForceMethodRequest {
+                support_releases: vec![SupportRelease {
+                    node_id: "C".into(),
+                    primary_support: SupportKind::Free,
+                    primary_normal_deg: 90.0,
+                }],
+                include_force: false,
+                include_kinematic: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!((result.kinematic_terms[0][0].unit_reaction - 1.0).abs() < 1e-10);
+        assert!((result.raw_kinematic_terms[0] + 0.01).abs() < 1e-10);
+        assert!((result.stiffness_redundants[0] - 0.01 / result.raw_matrix[0][0]).abs() < 1e-10);
+        let educational = calculate(
+            &model,
+            &fem,
+            &ForceMethodRequest {
+                support_releases: vec![SupportRelease {
+                    node_id: "C".into(),
+                    primary_support: SupportKind::Free,
+                    primary_normal_deg: 90.0,
+                }],
+                include_force: false,
+                include_kinematic: true,
+                educational_rounding: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(educational.kinematic_rhs_scale >= 10_000.0);
+        assert!(
+            (educational.stiffness_redundants[0] - result.stiffness_redundants[0]).abs() < 1e-6
+        );
+    }
+
+    #[test]
+    fn thermal_effect_uses_unit_diagram_and_symbolic_alpha() {
+        let (mut model, fem) = beam();
+        model.rods[0].temperature = Some(TemperatureLoad {
+            upper_or_left: 10.0,
+            lower_or_right: 0.0,
+        });
+        let result = calculate(
+            &model,
+            &fem,
+            &ForceMethodRequest {
+                support_releases: vec![SupportRelease {
+                    node_id: "C".into(),
+                    primary_support: SupportKind::Free,
+                    primary_normal_deg: 90.0,
+                }],
+                include_force: false,
+                include_thermal: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.thermal_terms[0].len(), 1);
+        assert!(result.thermal_terms[0][0].symbolic_alpha);
+        assert!(result.thermal_terms[0][0].moment_area.abs() > 0.0);
+        assert!(
+            (result.raw_matrix[0][0] * result.symbolic_redundants[0]
+                + result.raw_symbolic_thermal_terms[0])
+                .abs()
+                < 1e-9
+        );
+        assert!(result.symbolic_case.is_some());
+        assert!(result
+            .checks
+            .symbolic_balance
+            .unwrap()
+            .iter()
+            .all(|value| value.abs() < 1e-8));
+        assert!(crate::docx_report::build_force_method_word_report(&model, &fem, &result).is_ok());
+        let numeric = calculate_with_expansion(
+            &model,
+            &fem,
+            &ForceMethodRequest {
+                support_releases: vec![SupportRelease {
+                    node_id: "C".into(),
+                    primary_support: SupportKind::Free,
+                    primary_normal_deg: 90.0,
+                }],
+                include_force: false,
+                include_thermal: true,
+                ..Default::default()
+            },
+            ThermalExpansion::Numeric(1.0e-5),
+        )
+        .unwrap();
+        assert!(numeric.symbolic_case.is_none());
+        assert!(numeric
+            .checks
+            .stiffness_balance
+            .unwrap()
+            .iter()
+            .all(|value| value.abs() < 1e-8));
+        assert!(
+            (numeric.stiffness_redundants[0] - result.symbolic_redundants[0] * 1.0e-5).abs()
+                < 1e-10
+        );
+        let tiny = calculate_with_expansion(
+            &model,
+            &fem,
+            &ForceMethodRequest {
+                support_releases: vec![SupportRelease {
+                    node_id: "C".into(),
+                    primary_support: SupportKind::Free,
+                    primary_normal_deg: 90.0,
+                }],
+                include_force: false,
+                include_thermal: true,
+                educational_rounding: true,
+                ..Default::default()
+            },
+            ThermalExpansion::Numeric(1.0e-22),
+        )
+        .unwrap();
+        assert!(tiny.raw_thermal_terms[0].abs() < 1e-14);
+        assert_ne!(tiny.stiffness_redundants[0], 0.0);
+        assert!(tiny.stiffness_case.is_some());
+    }
+
+    #[test]
+    fn thermal_free_term_is_independent_of_member_endpoint_order() {
+        let (mut model, mut fem) = beam();
+        model.rods[0].temperature = Some(TemperatureLoad {
+            upper_or_left: 10.0,
+            lower_or_right: 0.0,
+        });
+        let request = ForceMethodRequest {
+            support_releases: vec![SupportRelease {
+                node_id: "C".into(),
+                primary_support: SupportKind::Free,
+                primary_normal_deg: 90.0,
+            }],
+            include_force: false,
+            include_thermal: true,
+            ..Default::default()
+        };
+        let original = calculate(&model, &fem, &request).unwrap();
+        model.rods[0].start_node = 1;
+        model.rods[0].end_node = 0;
+        fem.reconcile(&model);
+        let reversed = calculate(&model, &fem, &request).unwrap();
+        assert!(
+            (original.raw_symbolic_thermal_terms[0] - reversed.raw_symbolic_thermal_terms[0]).abs()
+                < 1e-9,
+            "original={}, reversed={}, areas={:?}/{:?}",
+            original.raw_symbolic_thermal_terms[0],
+            reversed.raw_symbolic_thermal_terms[0],
+            original.thermal_terms[0][0].moment_area,
+            reversed.thermal_terms[0][0].moment_area
+        );
+    }
+
+    #[test]
+    fn uniform_temperature_axial_term_is_endpoint_invariant() {
+        let (mut model, mut fem) = beam();
+        model.rods[0].temperature = Some(TemperatureLoad {
+            upper_or_left: 10.0,
+            lower_or_right: 10.0,
+        });
+        let request = ForceMethodRequest {
+            support_releases: vec![SupportRelease {
+                node_id: "C".into(),
+                primary_support: SupportKind::Free,
+                primary_normal_deg: 90.0,
+            }],
+            include_force: false,
+            include_thermal: true,
+            ..Default::default()
+        };
+        let original = calculate(&model, &fem, &request).unwrap();
+        model.rods[0].start_node = 1;
+        model.rods[0].end_node = 0;
+        fem.reconcile(&model);
+        let reversed = calculate(&model, &fem, &request).unwrap();
+        assert!(
+            (original.raw_symbolic_thermal_terms[0] - reversed.raw_symbolic_thermal_terms[0]).abs()
+                < 1e-9
+        );
+    }
+
+    #[test]
+    fn combined_numeric_effects_produce_report_in_educational_mode() {
+        let (mut model, mut fem) = beam();
+        for member in &mut fem.members {
+            member.ei = 10.0;
+        }
+        model.rods[0].temperature = Some(TemperatureLoad {
+            upper_or_left: 10.0,
+            lower_or_right: 0.0,
+        });
+        model.supports.push(SupportMotion {
+            node: 2,
+            direction: SupportDirection::Vertical,
+            normal_deg: 90.0,
+            displacement: 0.01,
+            unit_x_reaction: 0.0,
+            unit_y_reaction: 0.0,
+            unit_rotation_reaction: 0.0,
+        });
+        let result = calculate_with_expansion(
+            &model,
+            &fem,
+            &ForceMethodRequest {
+                support_releases: vec![SupportRelease {
+                    node_id: "C".into(),
+                    primary_support: SupportKind::Free,
+                    primary_normal_deg: 90.0,
+                }],
+                include_thermal: true,
+                include_kinematic: true,
+                educational_rounding: true,
+                ..Default::default()
+            },
+            ThermalExpansion::Numeric(1.0e-5),
+        )
+        .unwrap();
+        assert!(result.raw_thermal_terms[0].abs() > 0.0);
+        assert!(result.raw_kinematic_terms[0].abs() > 0.0);
+        assert!(result.symbolic_case.is_none());
+        assert!(crate::docx_report::build_force_method_word_report(&model, &fem, &result).is_ok());
     }
 
     #[test]
@@ -2319,6 +3335,13 @@ mod tests {
         };
         let result = calculate(&model, &fem, &request).unwrap();
         assert_eq!(result.original_redundancy, 2);
+        assert_eq!(result.actions.len(), 2);
+        for (action, (fx, fy)) in result.actions.iter().zip([(1.0, 0.0), (0.0, 1.0)]) {
+            assert_eq!(action.applied.len(), 2);
+            assert_eq!((action.applied[0].fx, action.applied[0].fy), (fx, fy));
+            assert_eq!((action.applied[1].fx, action.applied[1].fy), (-fx, -fy));
+            assert!(action.applied.iter().all(|load| load.mz == 0.0));
+        }
         matches_direct_fem(&result, &reference.actual, model.nodes.len());
     }
 

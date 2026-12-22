@@ -18,6 +18,7 @@
 #include <QEvent>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFontDatabase>
 #include <QFormLayout>
 #include <QHeaderView>
 #include <QHBoxLayout>
@@ -35,6 +36,7 @@
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -45,6 +47,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <tuple>
@@ -88,11 +91,67 @@ static QString cell(QTableWidget *table, int row, int col) {
   auto *item = table->item(row, col);
   return item ? item->text().trimmed() : QString();
 }
+
+static QString equationSubscript(int value) {
+  static const QString digits[] = {QStringLiteral("₀"), QStringLiteral("₁"),
+    QStringLiteral("₂"), QStringLiteral("₃"), QStringLiteral("₄"),
+    QStringLiteral("₅"), QStringLiteral("₆"), QStringLiteral("₇"),
+    QStringLiteral("₈"), QStringLiteral("₉")};
+  QString result;
+  for (const QChar digit : QString::number(value))
+    result += digits[digit.digitValue()];
+  return result;
+}
+
+static QString canonicalEquationSystem(int count, bool force, bool thermal, bool kinematic) {
+  QStringList rows;
+  for (int row = 1; row <= count; ++row) {
+    QStringList terms;
+    for (int column = 1; column <= count; ++column)
+      terms << QStringLiteral("δ%1%2·X%2")
+        .arg(equationSubscript(row), equationSubscript(column));
+    if (force) terms << QStringLiteral("Δ%1P").arg(equationSubscript(row));
+    if (thermal) terms << QStringLiteral("Δ%1t").arg(equationSubscript(row));
+    if (kinematic) terms << QStringLiteral("Δ%1c").arg(equationSubscript(row));
+    const QString brace = count == 1 ? QStringLiteral("{")
+      : row == 1 ? QStringLiteral("⎧")
+      : row == count ? QStringLiteral("⎩") : QStringLiteral("⎪");
+    rows << brace + QStringLiteral("  ") + terms.join(QStringLiteral(" + "))
+      + QStringLiteral(" = 0");
+  }
+  return rows.join(QLatin1Char('\n'));
+}
 static void put(QTableWidget *table, int row, int col, const QString &value) {
   table->setItem(row, col, new QTableWidgetItem(value));
 }
 static QString fmt(double value, int decimals) {
   return QString::number(value, 'f', decimals);
+}
+static QString coefficientFmt(double value, int decimals, bool educationalRounding) {
+  if (educationalRounding)
+    return fmt(std::abs(value) < 0.005 ? 0.0 : value, 2);
+  return value != 0.0 && std::abs(value) < 0.5 * std::pow(10.0, -decimals)
+    ? QString::number(value, 'g', 5) : fmt(value, decimals);
+}
+static QString forceUnknownExpression(const mohr::Document &document, int index,
+                                      int decimals, bool educationalRounding) {
+  QString expression = QStringLiteral("X%1 = %2")
+    .arg(equationSubscript(index + 1), coefficientFmt(
+      mohr::document_force_method_redundant_component(document, 3, index),
+      decimals, educationalRounding));
+  for (const auto &component : mohr::document_force_method_components(document)) {
+    const int stage = component.stage == 5 ? 8 : component.stage == 6 ? 9 : -1;
+    if (stage < 0) continue;
+    const double value = mohr::document_force_method_redundant_component(document, stage, index);
+    if (value == 0.0) continue;
+    const QString prefix = QStringLiteral("Коэффициент при ");
+    const QString label = qs(component.label).section(QLatin1Char(':'), 0, 0);
+    const QString symbol = label.startsWith(prefix) ? label.mid(prefix.size()) : label;
+    expression += value < 0.0 ? QStringLiteral(" − ") : QStringLiteral(" + ");
+    expression += QStringLiteral("(%1)·%2")
+      .arg(coefficientFmt(std::abs(value), decimals, educationalRounding), symbol);
+  }
+  return expression;
 }
 static ViewColors themeColors(int choice) {
   ViewColors colors;
@@ -137,6 +196,7 @@ MainWindow::MainWindow(QWidget *parent)
     applyTheme(0);
     if (!customColors_) colors_ = themeColors(0);
     for (auto *view : views_) view->setColors(colors_);
+    if (forceUnitSchemeView_) forceUnitSchemeView_->setColors(colors_);
     refreshScene();
   });
 }
@@ -194,15 +254,23 @@ void MainWindow::setupUi() {
   auto *viewMenu = menuBar()->addMenu(tr("Вид"));
   addAction(viewMenu, tr("Вписать схему"), [this] {
     for (auto *view : views_) view->resetView();
+    if (forceUnitSchemeView_) forceUnitSchemeView_->resetView();
     if (forceSumView_) forceSumView_->resetView();
-    for (auto *view : forceContributionViews_) view->resetView();
+    if (forceContributionView_) forceContributionView_->resetView();
   });
   auto *values = viewMenu->addAction(tr("Показывать ординаты"));
   values->setCheckable(true); values->setChecked(true);
   connect(values, &QAction::toggled, this, [this](bool v) {
     showValues_ = v; for (auto *view : views_) view->setShowValues(v);
+    if (forceUnitSchemeView_) forceUnitSchemeView_->setShowValues(v);
     if (forceSumView_) forceSumView_->setShowValues(v);
-    for (auto *view : forceContributionViews_) view->setShowValues(v);
+    if (forceContributionView_) forceContributionView_->setShowValues(v);
+  });
+  showTemperaturesAction_ = viewMenu->addAction(tr("Показывать температуры на схеме"));
+  showTemperaturesAction_->setCheckable(true);
+  connect(showTemperaturesAction_, &QAction::toggled, this, [this](bool visible) {
+    showTemperatures_ = visible;
+    refreshScene();
   });
   viewMenu->addSeparator();
 
@@ -232,9 +300,9 @@ void MainWindow::setupUi() {
     QWidget *manualControls = nullptr;
     if (i == 3) {
       auto *controls = new QHBoxLayout;
-      controls->addWidget(new QLabel(tr("Заданные смещения опор и реакции единичных систем")));
+      controls->addWidget(new QLabel(tr("Смещения опор · перемещение от −ΣRᵢcᵢ")));
       controls->addStretch();
-      auto *edit = new QPushButton(tr("Таблица смещений и искомая точка…"));
+      auto *edit = new QPushButton(tr("Смещения опор…"));
       controls->addWidget(edit);
       connect(edit, &QPushButton::clicked, this, [this] { motionEditor(); });
       layout->addLayout(controls);
@@ -468,13 +536,36 @@ void MainWindow::setupUi() {
     auto *controls = new QHBoxLayout;
     forceDegree_ = new QLabel(tr("Выберите основную систему"));
     controls->addWidget(forceDegree_, 1);
+    auto *forceOptionsButton = new QPushButton(tr("Состав расчёта ▾"));
+    controls->addWidget(forceOptionsButton);
+    forceOptions_ = new QWidget;
+    auto *optionsLayout = new QVBoxLayout(forceOptions_);
+    optionsLayout->addWidget(new QLabel(tr("Воздействия для метода сил")));
+    auto *effectRow = new QHBoxLayout;
+    forceForce_ = new QCheckBox(tr("Силовое"));
+    forceThermal_ = new QCheckBox(tr("Температурное"));
+    forceKinematic_ = new QCheckBox(tr("Кинематическое"));
+    forceForce_->setChecked(true);
+    for (auto *option : {forceForce_, forceThermal_, forceKinematic_})
+      effectRow->addWidget(option);
+    effectRow->addStretch();
+    optionsLayout->addLayout(effectRow);
+    auto *methodRow = new QHBoxLayout;
     forceEducational_ = new QCheckBox(tr("Учебный расчёт: округлять каждый шаг до 0,01"));
     forceSymmetry_ = new QCheckBox(tr("Проверить симметрию"));
     forceAxial_ = new QCheckBox(tr("Учитывать N·n/EA"));
-    controls->addWidget(forceEducational_);
-    controls->addWidget(forceSymmetry_);
-    controls->addWidget(forceAxial_);
     for (auto *option : {forceEducational_, forceSymmetry_, forceAxial_})
+      methodRow->addWidget(option);
+    methodRow->addStretch();
+    optionsLayout->addLayout(methodRow);
+    forceOptions_->hide();
+    connect(forceOptionsButton, &QPushButton::clicked, this, [this, forceOptionsButton] {
+      const bool open = forceOptions_->isHidden();
+      forceOptions_->setVisible(open);
+      forceOptionsButton->setText(open ? tr("Скрыть состав ▴") : tr("Состав расчёта ▾"));
+    });
+    for (auto *option : {forceEducational_, forceSymmetry_, forceAxial_,
+                         forceForce_, forceThermal_, forceKinematic_})
       connect(option, &QCheckBox::toggled, this, [this] {
         forceMethodSolved_ = false;
         refreshForceMethodViews();
@@ -494,6 +585,7 @@ void MainWindow::setupUi() {
       } catch (const std::exception &error) { showError(QString::fromUtf8(error.what())); }
     });
     layout->addLayout(controls);
+    layout->addWidget(forceOptions_);
     forceMethodTabs_ = new QTabWidget;
     forceMethodTabs_->addTab(views_[9], tr("Схема"));
 
@@ -502,10 +594,9 @@ void MainWindow::setupUi() {
     auto *primaryNote = new QLabel(tr("Замените лишние опорные связи и, при необходимости, разрежьте внутренний шарнир или стержень. "
                                    "Отделяемую ветвь задавайте названиями стержней через запятую. "
                                    "Совпадающие узлы разреза на схеме слегка разнесены только для наглядности. "
-                                   "Осевой разрез двухшарнирного стержня предполагает нулевое продольное удлинение; результат может отличаться от МКЭ с конечной EA. "
+                                   "Осевой разрез двухшарнирного стержня не учитывает механическое удлинение L/EA; свободное температурное удлинение учитывается. Результат может отличаться от МКЭ с конечной EA. "
                                    "Полный разрез обычного стержня вводит две пары сил и пару моментов в выбранном сечении. "
-                                   "Сейчас канонические уравнения учитывают механические нагрузки; "
-                                   "при температуре или заданном смещении опоры расчёт сообщит об ограничении."));
+                                   "Силовые, температурные и кинематические воздействия выбираются в составе расчёта метода сил."));
     primaryNote->setWordWrap(true);
     primaryLayout->addWidget(primaryNote);
     forceSupportTable_ = new QTableWidget;
@@ -516,12 +607,20 @@ void MainWindow::setupUi() {
     forceSupportTable_->setMaximumHeight(190);
     primaryLayout->addWidget(forceSupportTable_);
     forceHingeTable_ = new QTableWidget;
-    forceHingeTable_->setColumnCount(3);
+    forceHingeTable_->setColumnCount(4);
     forceHingeTable_->setHorizontalHeaderLabels({tr("Внутренний шарнир"),
-      tr("Примыкающие стержни"), tr("Стержни отделяемой ветви")});
-    forceHingeTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+      tr("Примыкающие стержни"), tr("Разрез: пары X и Y"),
+      tr("Стержни отделяемой ветви")});
+    forceHingeTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    forceHingeTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    forceHingeTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    forceHingeTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
     forceHingeTable_->setMaximumHeight(150);
     primaryLayout->addWidget(forceHingeTable_);
+    primaryLayout->addWidget(new QLabel(tr(
+      "Отметьте разрез шарнира. На обеих сторонах появятся противоположные пары сил X и Y; "
+      "для шарнира двух стержней отделяемая ветвь выбирается автоматически.")));
+    primaryLayout->addWidget(new QLabel(tr("Удаление двухшарнирного стержня: одна пара осевых сил")));
     forceMemberCutTable_ = new QTableWidget;
     forceMemberCutTable_->setColumnCount(3);
     forceMemberCutTable_->setHorizontalHeaderLabels({tr("Стержень"), tr("Концевые узлы"),
@@ -529,6 +628,7 @@ void MainWindow::setupUi() {
     forceMemberCutTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     forceMemberCutTable_->setMaximumHeight(140);
     primaryLayout->addWidget(forceMemberCutTable_);
+    primaryLayout->addWidget(new QLabel(tr("Полный разрез стержня в сечении: две пары сил и пара моментов")));
     forceSectionCutTable_ = new QTableWidget;
     forceSectionCutTable_->setColumnCount(4);
     forceSectionCutTable_->setHorizontalHeaderLabels({tr("Обычный стержень"), tr("Концевые узлы"),
@@ -544,26 +644,65 @@ void MainWindow::setupUi() {
     cutControls->addStretch();
     primaryLayout->addLayout(cutControls);
     connect(addHingeCut, &QPushButton::clicked, this, [this] {
-      const int source = forceHingeTable_->currentRow() < 0 ? 0 : forceHingeTable_->currentRow();
-      if (source >= forceHingeTable_->rowCount()) return;
+      const int source = forceHingeTable_->currentRow();
+      if (source < 0 || source >= forceHingeTable_->rowCount()) return;
+      auto *existing = qobject_cast<QCheckBox *>(forceHingeTable_->cellWidget(source, 2));
+      if (existing && !existing->isChecked()) {
+        existing->setChecked(true);
+        return;
+      }
+      const QStringList incident = cell(forceHingeTable_, source, 1)
+        .split(QLatin1Char(','), Qt::SkipEmptyParts);
+      if (incident.size() == 2) return;
+      QString branchName;
+      for (const QString &raw : incident) {
+        const QString candidate = raw.trimmed();
+        bool used = false;
+        for (int index = 0; index < forceHingeTable_->rowCount(); ++index) {
+          auto *branch = qobject_cast<QLineEdit *>(forceHingeTable_->cellWidget(index, 3));
+          auto *checked = qobject_cast<QCheckBox *>(forceHingeTable_->cellWidget(index, 2));
+          if (cell(forceHingeTable_, index, 0) == cell(forceHingeTable_, source, 0)
+              && checked && checked->isChecked() && branch
+              && branch->text().trimmed() == candidate) used = true;
+        }
+        if (!used) { branchName = candidate; break; }
+      }
+      if (branchName.isEmpty() && !incident.isEmpty()) branchName = incident.first().trimmed();
       const int row = forceHingeTable_->rowCount();
       forceHingeTable_->insertRow(row);
       for (int col : {0, 1}) {
         put(forceHingeTable_, row, col, cell(forceHingeTable_, source, col));
         forceHingeTable_->item(row, col)->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
       }
-      auto *cut = new QLineEdit;
-      cut->setPlaceholderText(tr("Стержни отделяемой ветви"));
-      forceHingeTable_->setCellWidget(row, 2, cut);
-      forceHingeTable_->setCurrentCell(row, 2);
-      connect(cut, &QLineEdit::textChanged, this, [this] {
+      auto *enabled = new QCheckBox(tr("Разрезать"));
+      enabled->setChecked(true);
+      forceHingeTable_->setCellWidget(row, 2, enabled);
+      auto *branch = new QLineEdit(branchName);
+      branch->setPlaceholderText(tr("Например: AB, BC"));
+      forceHingeTable_->setCellWidget(row, 3, branch);
+      forceHingeTable_->setCurrentCell(row, 3);
+      connect(enabled, &QCheckBox::toggled, this, [this, enabled] {
+        for (int index = 0; index < forceHingeTable_->rowCount(); ++index)
+          if (forceHingeTable_->cellWidget(index, 2) == enabled)
+            forceHingeTable_->setCurrentCell(index, 2);
         forceMethodSolved_ = false; refreshForceMethodViews();
       });
+      connect(branch, &QLineEdit::textChanged, this, [this] {
+        forceMethodSolved_ = false; refreshForceMethodViews();
+      });
+      forceMethodSolved_ = false;
+      refreshForceMethodViews();
     });
     connect(removeHingeCut, &QPushButton::clicked, this, [this] {
       const int row = forceHingeTable_->currentRow();
       if (row < 0) return;
-      forceHingeTable_->removeRow(row);
+      const QString id = cell(forceHingeTable_, row, 0);
+      int rowsForHinge = 0;
+      for (int index = 0; index < forceHingeTable_->rowCount(); ++index)
+        if (cell(forceHingeTable_, index, 0) == id) ++rowsForHinge;
+      if (rowsForHinge > 1) forceHingeTable_->removeRow(row);
+      else if (auto *enabled = qobject_cast<QCheckBox *>(forceHingeTable_->cellWidget(row, 2)))
+        enabled->setChecked(false);
       forceMethodSolved_ = false;
       refreshForceMethodViews();
     });
@@ -591,8 +730,9 @@ void MainWindow::setupUi() {
               [this] { refreshForceMethodViews(); });
       return page;
     };
-    forceMethodTabs_->addTab(diagramPage(views_[11], &forceLoadDiagramChoice_,
-      tr("Грузовая эпюра основной системы:")), tr("Грузовая эпюра"));
+    forceLoadPage_ = diagramPage(views_[11], &forceLoadDiagramChoice_,
+      tr("Грузовая эпюра основной системы:"));
+    forceMethodTabs_->addTab(forceLoadPage_, tr("Грузовая эпюра"));
     auto *unitPage = new QWidget;
     auto *unitLayout = new QVBoxLayout(unitPage);
     auto *unitControls = new QHBoxLayout;
@@ -604,21 +744,90 @@ void MainWindow::setupUi() {
                                   tr("Поперечная сила Q")});
     unitControls->addWidget(forceDiagramChoice_);
     unitLayout->addLayout(unitControls);
-    unitLayout->addWidget(views_[12], 1);
+    auto *unitSplit = new QSplitter(Qt::Vertical);
+    unitSplit->setChildrenCollapsible(false);
+    auto *schemePane = new QWidget;
+    auto *schemeLayout = new QVBoxLayout(schemePane);
+    schemeLayout->setContentsMargins(0, 0, 0, 0);
+    schemeLayout->addWidget(new QLabel(tr("Единичная система и её опорные реакции")));
+    forceUnitSchemeView_ = new FrameView;
+    schemeLayout->addWidget(forceUnitSchemeView_, 1);
+    auto *diagramPane = new QWidget;
+    auto *diagramLayout = new QVBoxLayout(diagramPane);
+    diagramLayout->setContentsMargins(0, 0, 0, 0);
+    diagramLayout->addWidget(new QLabel(tr("Эпюра выбранной единичной системы")));
+    diagramLayout->addWidget(views_[12], 1);
+    unitSplit->addWidget(schemePane);
+    unitSplit->addWidget(diagramPane);
+    unitSplit->setStretchFactor(0, 1);
+    unitSplit->setStretchFactor(1, 1);
+    unitLayout->addWidget(unitSplit, 1);
     connect(forceUnitChoice_, &QComboBox::currentIndexChanged, this,
             [this] { refreshForceMethodViews(); });
     connect(forceDiagramChoice_, &QComboBox::currentIndexChanged, this,
             [this] { refreshForceMethodViews(); });
     forceMethodTabs_->addTab(unitPage, tr("Эпюры от единичных заменяющих сил"));
+    auto *equationsPage = new QWidget;
+    auto *equationsLayout = new QVBoxLayout(equationsPage);
+    equationsLayout->addWidget(new QLabel(tr("Система канонических уравнений")));
+    forceEquationSystem_ = new QTextEdit;
+    forceEquationSystem_->setReadOnly(true);
+    forceEquationSystem_->setLineWrapMode(QTextEdit::NoWrap);
+    forceEquationSystem_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    forceEquationSystem_->setMinimumHeight(120);
+    forceEquationSystem_->setMaximumHeight(260);
+    equationsLayout->addWidget(forceEquationSystem_);
+    equationsLayout->addWidget(new QLabel(tr("Основные неизвестные Xᵢ")));
+    forceUnknowns_ = new QTextEdit;
+    forceUnknowns_->setReadOnly(true);
+    forceUnknowns_->setLineWrapMode(QTextEdit::NoWrap);
+    forceUnknowns_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    forceUnknowns_->setMaximumHeight(150);
+    equationsLayout->addWidget(forceUnknowns_);
+    equationsLayout->addWidget(new QLabel(tr("Жёсткости, подстановка и найденные усилия")));
     forceEquations_ = new QTextEdit;
     forceEquations_->setReadOnly(true);
-    forceMethodTabs_->addTab(forceEquations_, tr("Канонические уравнения"));
+    equationsLayout->addWidget(forceEquations_, 1);
+    forceMethodTabs_->addTab(equationsPage, tr("Канонические уравнения"));
     forceProducts_ = new QTextEdit;
     forceProducts_->setReadOnly(true);
     forceMethodTabs_->addTab(forceProducts_, tr("Перемножение эпюр"));
+    forceThermalDetails_ = new QTextEdit;
+    forceThermalDetails_->setReadOnly(true);
+    forceMethodTabs_->addTab(forceThermalDetails_, tr("Температурный вклад"));
+    forceKinematicDetails_ = new QTextEdit;
+    forceKinematicDetails_->setReadOnly(true);
+    forceMethodTabs_->addTab(forceKinematicDetails_, tr("Смещения опор"));
+    forceMethodTabs_->setTabVisible(forceMethodTabs_->indexOf(forceThermalDetails_), false);
+    forceMethodTabs_->setTabVisible(forceMethodTabs_->indexOf(forceKinematicDetails_), false);
+    forceContributionPage_ = new QWidget;
+    auto *contributionLayout = new QVBoxLayout(forceContributionPage_);
+    auto *contributionControls = new QHBoxLayout;
+    contributionControls->addWidget(new QLabel(tr("Заменяющая сила:")));
+    forceContributionUnitChoice_ = new QComboBox;
+    contributionControls->addWidget(forceContributionUnitChoice_, 1);
+    contributionControls->addWidget(new QLabel(tr("Часть Xᵢ:")));
+    forceContributionComponentChoice_ = new QComboBox;
+    contributionControls->addWidget(forceContributionComponentChoice_, 1);
+    contributionLayout->addLayout(contributionControls);
+    forceContributionLabel_ = new QLabel;
+    forceContributionLabel_->setWordWrap(true);
+    contributionLayout->addWidget(forceContributionLabel_);
+    forceContributionView_ = new FrameView;
+    forceContributionView_->setDiagramOnly(true);
+    forceContributionView_->setUseLocalAxesForDiagram(true);
+    contributionLayout->addWidget(forceContributionView_, 1);
+    connect(forceContributionUnitChoice_, &QComboBox::currentIndexChanged, this,
+            [this] { refreshForceMethodViews(); });
+    connect(forceContributionComponentChoice_, &QComboBox::currentIndexChanged, this,
+            [this] { refreshForceMethodViews(); });
+    forceMethodTabs_->addTab(forceContributionPage_, tr("MᵢXᵢ"));
     forceSumPage_ = new QWidget;
     auto *sumLayout = new QVBoxLayout(forceSumPage_);
     auto *sumControls = new QHBoxLayout;
+    sumControls->addWidget(new QLabel(tr("Вклад:")));
+    forceSumComponentChoice_ = new QComboBox;
+    sumControls->addWidget(forceSumComponentChoice_, 1);
     sumControls->addWidget(new QLabel(tr("Этап сложения:")));
     forceSumStepChoice_ = new QComboBox;
     sumControls->addWidget(forceSumStepChoice_, 1);
@@ -651,6 +860,8 @@ void MainWindow::setupUi() {
     sumLayout->addWidget(forceSumTable_);
     connect(forceSumStepChoice_, &QComboBox::currentIndexChanged, this,
             [this] { refreshForceMethodViews(); });
+    connect(forceSumComponentChoice_, &QComboBox::currentIndexChanged, this,
+            [this] { refreshForceMethodViews(); });
     connect(forceSumRodChoice_, &QComboBox::currentIndexChanged, this,
             [this] { refreshForceMethodSumTable(); });
     connect(forceSumPosition_, &QDoubleSpinBox::valueChanged, this,
@@ -658,8 +869,13 @@ void MainWindow::setupUi() {
     connect(forceSumSideChoice_, &QComboBox::currentIndexChanged, this,
             [this] { refreshForceMethodSumTable(); });
     forceMethodTabs_->addTab(forceSumPage_, tr("Сложение эпюр M"));
-    forceMethodTabs_->addTab(diagramPage(views_[13], &forceFinalDiagramChoice_,
-      tr("Итоговая эпюра:")), tr("Итоговые эпюры"));
+    auto *finalPage = diagramPage(views_[13], &forceFinalDiagramChoice_, tr("Итоговая эпюра:"));
+    forceFinalComponentChoice_ = new QComboBox;
+    forceFinalComponentChoice_->addItem(tr("Численный вклад"), 2);
+    qobject_cast<QVBoxLayout *>(finalPage->layout())->insertWidget(1, forceFinalComponentChoice_);
+    connect(forceFinalComponentChoice_, &QComboBox::currentIndexChanged, this,
+            [this] { refreshForceMethodViews(); });
+    forceMethodTabs_->addTab(finalPage, tr("Итоговые эпюры"));
     forceChecks_ = new QTextEdit;
     forceChecks_->setReadOnly(true);
     forceMethodTabs_->addTab(forceChecks_, tr("Проверки"));
@@ -777,8 +993,10 @@ void MainWindow::refreshForceMethodChoices() {
     if (normal) previousNormals.insert(id, normal->value());
   }
   for (int row = 0; row < forceHingeTable_->rowCount(); ++row) {
-    auto *cut = qobject_cast<QLineEdit *>(forceHingeTable_->cellWidget(row, 2));
-    if (cut) previousCuts[cell(forceHingeTable_, row, 0)].append(cut->text());
+    auto *enabled = qobject_cast<QCheckBox *>(forceHingeTable_->cellWidget(row, 2));
+    auto *branch = qobject_cast<QLineEdit *>(forceHingeTable_->cellWidget(row, 3));
+    if (enabled && enabled->isChecked() && branch)
+      previousCuts[cell(forceHingeTable_, row, 0)].append(branch->text());
   }
   for (int row = 0; row < forceMemberCutTable_->rowCount(); ++row) {
     auto *cut = qobject_cast<QCheckBox *>(forceMemberCutTable_->cellWidget(row, 2));
@@ -799,7 +1017,10 @@ void MainWindow::refreshForceMethodChoices() {
     for (const auto &[box, checked] : {
       std::pair{forceEducational_, options.educational_rounding},
       std::pair{forceSymmetry_, options.check_symmetry},
-      std::pair{forceAxial_, options.include_axial}}) {
+      std::pair{forceAxial_, options.include_axial},
+      std::pair{forceForce_, options.include_force},
+      std::pair{forceThermal_, options.include_thermal},
+      std::pair{forceKinematic_, options.include_kinematic}}) {
       const QSignalBlocker blocked(box);
       box->setChecked(checked);
     }
@@ -841,11 +1062,11 @@ void MainWindow::refreshForceMethodChoices() {
     auto *cut = new QCheckBox(tr("Разрезать"));
     const bool eligible = rod.hinge_start && rod.hinge_end
       && std::abs(rod.qx) <= 1e-12 && std::abs(rod.qy) <= 1e-12
-      && !rod.has_temperature && !rodsWithPointLoads.contains(rod.index);
+      && !rodsWithPointLoads.contains(rod.index);
     cut->setEnabled(eligible);
     cut->setChecked(eligible && previousMemberCuts.contains(id));
     if (!eligible)
-      cut->setToolTip(tr("Нужны шарниры на обоих концах и отсутствие нагрузок на стержне."));
+      cut->setToolTip(tr("Нужны шарниры на обоих концах и отсутствие силовых нагрузок на длине стержня."));
     forceMemberCutTable_->setCellWidget(row, 2, cut);
     connect(cut, &QCheckBox::toggled, this, [this] {
       forceMethodSolved_ = false; refreshForceMethodViews();
@@ -857,18 +1078,14 @@ void MainWindow::refreshForceMethodChoices() {
       qs(nodes[rod.start].id) + QString::fromUtf8("–") + qs(nodes[rod.end].id));
     for (int col : {0, 1})
       forceSectionCutTable_->item(sectionRow, col)->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-    const bool sectionEligible = !rod.hinge_start && !rod.hinge_end && !rod.has_temperature;
     auto *sectionCut = new QCheckBox(tr("Разрезать"));
-    sectionCut->setEnabled(sectionEligible);
-    sectionCut->setChecked(sectionEligible && previousSectionCuts.contains(id));
-    if (!sectionEligible)
-      sectionCut->setToolTip(tr("Полный разрез доступен для стержня без шарниров на концах и температурной нагрузки."));
+    sectionCut->setChecked(previousSectionCuts.contains(id));
+    sectionCut->setToolTip(tr("Разрез в выбранном сечении заменяется парами сил X, Y и моментов M. Устойчивость основной системы проверяется при расчёте."));
     forceSectionCutTable_->setCellWidget(sectionRow, 2, sectionCut);
     auto *position = number(previousSectionCuts.value(id, 0.5), 6);
     position->setRange(0.000001, 0.999999);
     position->setSingleStep(0.01);
     position->setToolTip(tr("Доля длины от начального узла к конечному: 0 < ξ < 1"));
-    position->setEnabled(sectionEligible);
     forceSectionCutTable_->setCellWidget(sectionRow, 3, position);
     connect(sectionCut, &QCheckBox::toggled, this, [this] {
       forceMethodSolved_ = false; refreshForceMethodViews();
@@ -924,10 +1141,20 @@ void MainWindow::refreshForceMethodChoices() {
         put(forceHingeTable_, row, 1, incident.join(", "));
         for (int col : {0, 1})
           forceHingeTable_->item(row, col)->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-        auto *cut = new QLineEdit(entry);
-        cut->setPlaceholderText(tr("Например: AB, BC"));
-        forceHingeTable_->setCellWidget(row, 2, cut);
-        connect(cut, &QLineEdit::textChanged, this, [this] {
+        auto *enabled = new QCheckBox(tr("Разрезать"));
+        enabled->setChecked(!entry.isEmpty());
+        forceHingeTable_->setCellWidget(row, 2, enabled);
+        auto *branch = new QLineEdit(entry.isEmpty() && incident.size() == 2
+          ? incident.first() : entry);
+        branch->setPlaceholderText(tr("Например: AB, BC"));
+        forceHingeTable_->setCellWidget(row, 3, branch);
+        connect(enabled, &QCheckBox::toggled, this, [this, enabled] {
+          for (int index = 0; index < forceHingeTable_->rowCount(); ++index)
+            if (forceHingeTable_->cellWidget(index, 2) == enabled)
+              forceHingeTable_->setCurrentCell(index, 2);
+          forceMethodSolved_ = false; refreshForceMethodViews();
+        });
+        connect(branch, &QLineEdit::textChanged, this, [this] {
           forceMethodSolved_ = false; refreshForceMethodViews();
         });
       }
@@ -1096,7 +1323,7 @@ void MainWindow::refreshScene() {
       : i == 4 ? femDiagramNames.value(femField_)
                                        : manualDiagramNames.value(manualField);
     views_[i]->setDiagram(curve, diagramName,
-                          colors_.diagrams, displayDecimals_);
+                          colors_.diagrams, i == 3 ? 5 : displayDecimals_);
     views_[i]->setDiagramValueProvider([this, i](int rod, double t) {
       try {
         if (i == 4 && femSolved_)
@@ -1115,11 +1342,14 @@ void MainWindow::refreshScene() {
     views_[i]->setShowValues(showValues_);
   }
   views_[0]->setLoads(loadedNodes, loadedRods);
+  views_[0]->setTemperatures(showTemperatures_ ? loadedRods : QVector<mohr::RodDto>());
   views_[0]->setPointLoads(pointLoads);
   views_[0]->setReactions(actualReactions, reactionActual_, displayDecimals_);
   views_[5]->setLoads(loadedNodes, loadedRods);
   views_[4]->setLoads(loadedNodes, loadedRods);
   views_[6]->setLoads(caseNodes, caseRods);
+  views_[6]->setTemperatures(showTemperatures_ && femCase_ == 0
+    ? loadedRods : QVector<mohr::RodDto>());
   views_[2]->setTemperatures(loadedRods);
   auto supportNodes = loadedNodes;
   auto supportRods = loadedRods;
@@ -1441,7 +1671,8 @@ bool MainWindow::saveProject(bool choosePath) {
     mohr::document_set_force_method_request(*document_, std::move(supports),
       std::move(hinges), std::move(memberCuts), std::move(sectionCuts),
       forceEducational_->isChecked(), forceSymmetry_->isChecked(),
-      forceAxial_->isChecked());
+      forceAxial_->isChecked(), forceForce_->isChecked(),
+      forceThermal_->isChecked(), forceKinematic_->isChecked());
     const QString existing = qs(mohr::document_path(*document_));
     const QString path = choosePath || existing.isEmpty() ? pathForSave() : existing;
     if (path.isEmpty()) return false;
@@ -1465,7 +1696,8 @@ void MainWindow::exportWord() {
     mohr::document_set_force_method_request(*document_, std::move(supports),
       std::move(hinges), std::move(memberCuts), std::move(sectionCuts),
       forceEducational_->isChecked(), forceSymmetry_->isChecked(),
-      forceAxial_->isChecked());
+      forceAxial_->isChecked(), forceForce_->isChecked(),
+      forceThermal_->isChecked(), forceKinematic_->isChecked());
   } catch (const std::exception &error) { showError(QString::fromUtf8(error.what())); return; }
   if (qs(mohr::document_path(*document_)).isEmpty() && !saveProject(false)) return;
   try {
@@ -1517,6 +1749,7 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
   paper.diagrams = QColor("#bf5a20");
   preview.beginUpdate();
   preview.setReportMode(true);
+  preview.setEducationalRounding(forceEducational_->isChecked());
   preview.setColors(paper);
   preview.setModel(points, nodeNames, edges, rodNames);
   preview.setHingeNodes(hinges);
@@ -1528,9 +1761,15 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
   preview.endUpdate();
 
   const auto units = mohr::document_force_method_units(*document_);
-  for (std::uint8_t stage = 0; stage <= 2; ++stage) {
+  QVector<std::uint8_t> stages;
+  if (forceForce_->isChecked()) stages.append(0);
+  stages.append(1);
+  stages.append(2);
+  for (const auto &component : mohr::document_force_method_components(*document_))
+    if (component.stage > 2) stages.append(component.stage);
+  for (const std::uint8_t stage : stages) {
     const std::uint32_t count = stage == 1 ? static_cast<std::uint32_t>(units.size()) : 1;
-    if (stage == 2) {
+    if (stage == 2 || stage >= 5) {
       QVector<QPointF> originalPoints;
       QStringList originalNames, originalRodNames;
       QVector<bool> originalHinges, originalLocalAxes;
@@ -1555,7 +1794,8 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
       preview.setLocalAxisDirections(originalLocalAxes);
       preview.endUpdate();
     }
-    preview.setCutRods(stage == 2 ? QVector<bool>(originalRods.size(), false) : cuts);
+    preview.setCutRods(stage == 2 || stage >= 5
+      ? QVector<bool>(originalRods.size(), false) : cuts);
     for (std::uint32_t unit = 0; unit < count; ++unit) {
       for (std::uint8_t field = 0; field < 3; ++field) {
         QVector<mohr::CurvePointDto> curve;
@@ -1581,7 +1821,7 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
 void MainWindow::updateTitle() {
   const QString path = qs(mohr::document_path(*document_));
   setWindowTitle((path.isEmpty() ? tr("Новая схема") : QFileInfo(path).fileName()) +
-                 " — Mohr Frame 1.0.3");
+                 " — Mohr Frame 1.0.4-pre.1");
 }
 void MainWindow::restoreUiSettings() {
   QSettings s;
@@ -1590,6 +1830,8 @@ void MainWindow::restoreUiSettings() {
   displayDecimals_ = s.value("display/decimals", 2).toInt();
   reactionActual_ = s.value("display/reactionActual", true).toBool();
   showValues_ = s.value("display/ordinates", true).toBool();
+  showTemperatures_ = s.value("display/temperaturesOnScheme", false).toBool();
+  showTemperaturesAction_->setChecked(showTemperatures_);
   themeIndex_ = s.value("display/theme", 2).toInt();
   colors_ = themeColors(themeIndex_);
   customColors_ = s.value("colors/customized", false).toBool();
@@ -1636,6 +1878,7 @@ void MainWindow::saveUiSettings() {
   s.setValue("display/decimals", displayDecimals_);
   s.setValue("display/reactionActual", reactionActual_);
   s.setValue("display/ordinates", showValues_);
+  s.setValue("display/temperaturesOnScheme", showTemperatures_);
   s.setValue("display/theme", themeIndex_);
   if (!customColors_) s.remove("colors");
   else {
@@ -1703,197 +1946,129 @@ void MainWindow::stiffnessEditor(int mode) {
 void MainWindow::motionEditor() {
   struct Row {
     int node;
-    int direction;
-    double normal;
-    double displacement;
-    double rx;
-    double ry;
-    double rphi;
     QString support;
+    double normal;
+    std::array<bool, 4> enabled = {};
+    std::array<double, 4> displacement = {};
   };
   const auto nodes = mohr::document_nodes(*document_);
   const auto motions = mohr::document_motions(*document_);
   QVector<Row> rows;
-  auto append = [&](int node, int direction, double normal, const QString &support) {
-    Row row{node, direction, normal, 0, 0, 0, 0, support};
-    for (const auto &motion : motions) {
-      if (static_cast<int>(motion.node) != node || motion.direction != direction) continue;
-      if (direction == 3 && std::abs(motion.normal_deg - normal) > 1e-9) continue;
-      row.displacement = motion.displacement;
-      row.rx = motion.rx; row.ry = motion.ry; row.rphi = motion.rphi;
-      break;
-    }
-    rows.append(row);
-  };
   for (const auto &node : nodes) {
-    const int index = static_cast<int>(node.index);
+    Row row{static_cast<int>(node.index), {}, node.normal_deg};
     switch (node.support) {
       case 1:
-        append(index, 0, node.normal_deg, tr("Заделка"));
-        append(index, 1, node.normal_deg, tr("Заделка"));
-        append(index, 2, node.normal_deg, tr("Заделка"));
+        row.support = tr("Заделка");
+        row.enabled = {true, true, true, false};
         break;
       case 2:
-        append(index, 0, node.normal_deg, tr("Неподвижный шарнир"));
-        append(index, 1, node.normal_deg, tr("Неподвижный шарнир"));
+        row.support = tr("Неподвижный шарнир");
+        row.enabled = {true, true, false, false};
         break;
       case 3:
       case 4: {
         const double angle = node.normal_deg * std::acos(-1.0) / 180.0;
         const int direction = std::abs(std::sin(angle)) < 1e-10 ? 0
           : std::abs(std::cos(angle)) < 1e-10 ? 1 : 3;
-        const QString support = node.support == 3 ? tr("Подвижный шарнир")
-                                                   : tr("Скользящая заделка");
-        append(index, direction, node.normal_deg, support);
-        if (node.support == 4) append(index, 2, node.normal_deg, support);
+        row.support = node.support == 3 ? tr("Подвижный шарнир")
+                                        : tr("Скользящая заделка");
+        row.enabled[direction] = true;
+        if (node.support == 4) row.enabled[2] = true;
         break;
       }
-      default: break;
+      default: continue;
     }
-  }
-  for (const auto &motion : motions) {
-    const bool present = std::any_of(rows.begin(), rows.end(), [&](const Row &row) {
-      return row.node == static_cast<int>(motion.node) && row.direction == motion.direction;
-    });
-    if (!present) append(static_cast<int>(motion.node), motion.direction,
-                         motion.normal_deg, tr("Ручная связь"));
+    for (const auto &motion : motions) {
+      const int direction = static_cast<int>(motion.direction);
+      if (static_cast<int>(motion.node) == row.node && direction >= 0 && direction < 4
+          && row.enabled[direction] && (direction != 3
+            || std::abs(motion.normal_deg - row.normal) < 1e-9))
+        row.displacement[direction] = motion.displacement;
+    }
+    rows.append(row);
   }
 
   QDialog dialog(this);
   dialog.setWindowTitle(tr("Таблица смещений опор"));
-  dialog.resize(970, 540);
+  dialog.resize(760, 500);
   QVBoxLayout layout(&dialog);
   auto *targetRow = new QHBoxLayout;
   targetRow->addWidget(new QLabel(tr("Искомая точка:")));
   auto *target = choice(pointNames(), static_cast<int>(mohr::document_target_node(*document_)));
   targetRow->addWidget(target, 1);
   layout.addLayout(targetRow);
-  auto *hint = new QLabel(tr("cX: вправо; cY: вверх; cφ: против часовой стрелки. "
-                             "Для наклонной опоры cN задаётся вдоль нормали. "
-                             "Итог: −Σ Rᵢ·cᵢ."));
+  auto *hint = new QLabel(tr("Введите только смещения по действующим связям опор. "
+                             "cX: вправо; cY: вверх; cφ: против часовой стрелки; "
+                             "cN: вдоль нормали наклонной опоры. "
+                             "Реакции единичных систем программа найдёт при расчёте МКЭ."));
   hint->setWordWrap(true);
   layout.addWidget(hint);
-  auto *table = new QTableWidget(rows.size(), 7);
-  table->setHorizontalHeaderLabels({tr("Точка"), tr("Тип опоры"), tr("Связь"),
-    tr("Смещение c"), tr("R для ед. X"), tr("R для ед. Y"), tr("R для ед. φ")});
+  auto *table = new QTableWidget(rows.size(), 6);
+  table->setHorizontalHeaderLabels({tr("Точка"), tr("Тип опоры"),
+    tr("cX"), tr("cY"), tr("cφ"), tr("cN")});
   table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
   table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-  table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+  table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
   table->verticalHeader()->setVisible(false);
+  QVector<std::array<QDoubleSpinBox *, 4>> editors;
   for (int i = 0; i < rows.size(); ++i) {
     const auto &row = rows[i];
-    const QString direction = row.direction == 0 ? "X" : row.direction == 1 ? "Y"
-      : row.direction == 2 ? "φ" : QString("N (%1°)").arg(row.normal);
     for (const auto &[column, value] : {
-      std::pair{0, qs(nodes[row.node].id)}, std::pair{1, row.support},
-      std::pair{2, direction}, std::pair{4, fmt(row.rx, displayDecimals_)},
-      std::pair{5, fmt(row.ry, displayDecimals_)},
-      std::pair{6, fmt(row.rphi, displayDecimals_)}}) {
+      std::pair{0, qs(nodes[row.node].id)}, std::pair{1, row.support}}) {
       auto *item = new QTableWidgetItem(value);
       item->setFlags(item->flags() & ~Qt::ItemIsEditable);
       table->setItem(i, column, item);
     }
-    table->setCellWidget(i, 3, number(row.displacement));
+    std::array<QDoubleSpinBox *, 4> fields = {};
+    for (int direction = 0; direction < 4; ++direction) {
+      if (row.enabled[direction]) {
+        auto *input = number(row.displacement[direction], 5);
+        input->setSingleStep(0.00001);
+        if (direction == 3) input->setToolTip(tr("Нормаль: %1°").arg(row.normal));
+        table->setCellWidget(i, direction + 2, input);
+        fields[direction] = input;
+      } else {
+        auto *item = new QTableWidgetItem("—");
+        item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+        table->setItem(i, direction + 2, item);
+      }
+    }
+    editors.append(fields);
   }
   layout.addWidget(table, 1);
-  connect(target, &QComboBox::currentIndexChanged, table, [table] {
-    for (int row = 0; row < table->rowCount(); ++row)
-      for (int column = 4; column <= 6; ++column)
-        table->item(row, column)->setText("—");
-  });
-  auto *note = new QLabel(tr("Реакции будут рассчитаны для выбранной искомой точки по единичным "
-                             "системам МКЭ. Нужна геометрически неизменяемая рама; "
-                             "для статически неопределимой рамы задайте EA и EI."));
+  auto *note = new QLabel(tr("После сохранения смещений выполните расчёт МКЭ. "
+                             "Выберите нужные направления X, Y, φ в составе расчёта. "
+                             "Кинематическое перемещение вычисляется как −ΣRᵢ·cᵢ "
+                             "с округлением вкладов и суммы до 0,00001."));
   note->setWordWrap(true);
   layout.addWidget(note);
   auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel);
-  auto *calculate = buttons->addButton(tr("Применить и рассчитать реакции"), QDialogButtonBox::AcceptRole);
+  auto *calculate = buttons->addButton(tr("Сохранить смещения"), QDialogButtonBox::AcceptRole);
   calculate->setEnabled(!rows.isEmpty());
-  auto *manual = buttons->addButton(tr("Ручной ввод…"), QDialogButtonBox::ActionRole);
   layout.addWidget(buttons);
   connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-  connect(manual, &QPushButton::clicked, &dialog, [this, &dialog] {
-    dialog.reject();
-    manualMotionEditor();
-  });
-  connect(calculate, &QPushButton::clicked, &dialog, [this, rows, table, target, &dialog] {
+  connect(calculate, &QPushButton::clicked, &dialog, [this, rows, motions, editors, target, &dialog] {
     try {
       auto draft = mohr::clone_document(*document_);
       mohr::document_set_target(*draft, target->currentIndex());
+      for (const auto &motion : motions)
+        mohr::document_remove_support_motion(*draft, motion.node, motion.direction);
       for (int i = 0; i < rows.size(); ++i) {
         const auto &row = rows[i];
-        const double c = qobject_cast<QDoubleSpinBox*>(table->cellWidget(i, 3))->value();
-        mohr::document_set_support_motion(*draft, row.node, row.direction, row.normal, c,
-                                          row.rx, row.ry, row.rphi);
+        for (int direction = 0; direction < 4; ++direction) {
+          if (!row.enabled[direction]) continue;
+          mohr::document_set_support_motion(*draft, row.node, direction, row.normal,
+            editors[i][direction]->value(), 0.0, 0.0, 0.0);
+        }
       }
-      mohr::document_recalculate_kinematic_reactions(*draft);
       document_ = std::move(draft);
       femSolved_ = false;
+      forceMethodSolved_ = false;
       refresh();
       dialog.accept();
     } catch (const std::exception &e) { showError(e.what()); }
   });
   dialog.exec();
-}
-
-void MainWindow::manualMotionEditor() {
-  QDialog dialog(this); dialog.setWindowTitle(tr("Заданные перемещения опор"));
-  QFormLayout form(&dialog);
-  auto *node = choice(pointNames());
-  auto *direction = choice({"X", "Y", "φ", tr("Нормаль")});
-  auto *normal = number(90), *displacement = number();
-  auto *rx = number(), *ry = number(), *rphi = number();
-  form.addRow(tr("Точка"), node); form.addRow(tr("Направление"), direction);
-  form.addRow(tr("Угол нормали"), normal);
-  form.addRow(tr("Заданное смещение c"), displacement);
-  form.addRow(tr("R для единичной X"), rx);
-  form.addRow(tr("R для единичной Y"), ry);
-  form.addRow(tr("R для единичного φ"), rphi);
-  auto *existing = new QComboBox;
-  existing->addItem(tr("Новая связь"), -1);
-  const auto motions = mohr::document_motions(*document_);
-  for (int i = 0; i < static_cast<int>(motions.size()); ++i)
-    existing->addItem(QString("%1 / %2").arg(pointNames().value(motions[i].node))
-                      .arg(motions[i].direction), i);
-  form.addRow(tr("Существующие"), existing);
-  auto *removeMotion = new QPushButton(tr("Удалить выбранную связь"));
-  form.addRow(removeMotion);
-  connect(removeMotion, &QPushButton::clicked, &dialog, [this,existing,motions,&dialog] {
-    const int i = existing->currentData().toInt();
-    if (i < 0 || i >= static_cast<int>(motions.size())) return;
-    try {
-      mohr::document_remove_support_motion(*document_, motions[i].node, motions[i].direction);
-      femSolved_ = false;
-      refresh();
-      dialog.reject();
-    } catch (const std::exception &e) { showError(e.what()); }
-  });
-  connect(existing, &QComboBox::currentIndexChanged, &dialog, [=](int index) {
-    const int i = existing->itemData(index).toInt();
-    if (i < 0 || i >= static_cast<int>(motions.size())) return;
-    const auto &m = motions[i];
-    node->setCurrentIndex(m.node); direction->setCurrentIndex(m.direction);
-    normal->setValue(m.normal_deg); displacement->setValue(m.displacement);
-    rx->setValue(m.rx); ry->setValue(m.ry); rphi->setValue(m.rphi);
-  });
-  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-  form.addRow(buttons);
-  connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-  connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-  if (dialog.exec() != QDialog::Accepted) return;
-  try {
-    auto draft = mohr::clone_document(*document_);
-    const int oldIndex = existing->currentData().toInt();
-    if (oldIndex >= 0 && oldIndex < static_cast<int>(motions.size()))
-      mohr::document_remove_support_motion(*draft, motions[oldIndex].node,
-                                           motions[oldIndex].direction);
-    mohr::document_set_support_motion(*draft, node->currentIndex(),
-      direction->currentIndex(), normal->value(), displacement->value(),
-      rx->value(), ry->value(), rphi->value());
-    document_ = std::move(draft);
-    femSolved_ = false;
-    refresh();
-  } catch (const std::exception &e) { showError(e.what()); }
 }
 
 void MainWindow::settingsEditor() {
@@ -2124,8 +2299,13 @@ bool MainWindow::collectForceMethodChoices(
     }
     for (int row = 0; row < forceHingeTable_->rowCount(); ++row) {
       const QString id = cell(forceHingeTable_, row, 0);
-      auto *entry = qobject_cast<QLineEdit *>(forceHingeTable_->cellWidget(row, 2));
-      if (!entry || entry->text().trimmed().isEmpty()) continue;
+      auto *enabled = qobject_cast<QCheckBox *>(forceHingeTable_->cellWidget(row, 2));
+      auto *entry = qobject_cast<QLineEdit *>(forceHingeTable_->cellWidget(row, 3));
+      if (!enabled || !enabled->isChecked()) continue;
+      if (!entry || entry->text().trimmed().isEmpty()) {
+        showError(tr("Для разреза шарнира %1 укажите отделяемую ветвь").arg(id));
+        return false;
+      }
       mohr::ForceHingeCutDto cut;
       cut.node_index = nodeIndices.value(id);
       const QStringList names = entry->text().split(QRegularExpression("[,;]+"), Qt::SkipEmptyParts);
@@ -2180,7 +2360,8 @@ void MainWindow::solveForceMethod() {
     timer.start();
     mohr::document_solve_force_method(*document_, std::move(supports), std::move(hinges),
       std::move(memberCuts), std::move(sectionCuts),
-      forceEducational_->isChecked(), forceSymmetry_->isChecked(), forceAxial_->isChecked());
+      forceEducational_->isChecked(), forceSymmetry_->isChecked(), forceAxial_->isChecked(),
+      forceForce_->isChecked(), forceThermal_->isChecked(), forceKinematic_->isChecked());
     forceMethodSolved_ = true;
     forceDegree_->setText(qs(mohr::document_force_method_degree(*document_)));
     {
@@ -2188,10 +2369,25 @@ void MainWindow::solveForceMethod() {
       forceUnitChoice_->clear();
       for (const auto &label : mohr::document_force_method_units(*document_))
         forceUnitChoice_->addItem(qs(label));
+      forceUnitChoice_->addItem(tr("Сумма единичных систем (без Xᵢ)"));
     }
-    rebuildForceMethodContributionTabs();
-    forceEquations_->setPlainText(qs(mohr::document_force_method_details(*document_, 1)));
+    {
+      const QSignalBlocker blocked(forceFinalComponentChoice_);
+      forceFinalComponentChoice_->clear();
+      for (const auto &component : mohr::document_force_method_components(*document_))
+        forceFinalComponentChoice_->addItem(qs(component.label), component.stage);
+    }
+    rebuildForceMethodContributionChoices();
+    forceEquationSystem_->setPlainText(canonicalEquationSystem(
+      forceUnitChoice_->count() - 1, forceForce_->isChecked(),
+      forceThermal_->isChecked(), forceKinematic_->isChecked()));
+    forceEquations_->setPlainText(
+      qs(mohr::document_force_method_details(*document_, 1))
+      + QStringLiteral("\n\n")
+      + qs(mohr::document_force_method_details(*document_, 6)));
     forceProducts_->setPlainText(qs(mohr::document_force_method_details(*document_, 2)));
+    forceThermalDetails_->setPlainText(qs(mohr::document_force_method_details(*document_, 4)));
+    forceKinematicDetails_->setPlainText(qs(mohr::document_force_method_details(*document_, 5)));
     forceChecks_->setPlainText(qs(mohr::document_force_method_details(*document_, 3)));
     refreshForceMethodViews();
     tabs_->setCurrentIndex(5);
@@ -2200,48 +2396,61 @@ void MainWindow::solveForceMethod() {
     statusBar()->showMessage(tr("Метод сил рассчитан за %1 мс").arg(timer.elapsed()), 10000);
   } catch (const std::exception &error) {
     forceMethodSolved_ = false;
-    rebuildForceMethodContributionTabs();
+    rebuildForceMethodContributionChoices();
     showError(QString::fromUtf8(error.what()));
   }
 }
 
-void MainWindow::rebuildForceMethodContributionTabs() {
-  for (auto *page : forceContributionPages_) {
-    forceMethodTabs_->removeTab(forceMethodTabs_->indexOf(page));
-    page->deleteLater();
-  }
-  forceContributionPages_.clear();
-  forceContributionViews_.clear();
-  forceContributionLabels_.clear();
+void MainWindow::rebuildForceMethodContributionChoices() {
+  const QSignalBlocker unitBlocked(forceContributionUnitChoice_);
+  const QSignalBlocker contributionBlocked(forceContributionComponentChoice_);
   const QSignalBlocker stepBlocked(forceSumStepChoice_);
+  const QSignalBlocker componentBlocked(forceSumComponentChoice_);
   const QSignalBlocker rodBlocked(forceSumRodChoice_);
+  forceContributionUnitChoice_->clear();
+  forceContributionComponentChoice_->clear();
   forceSumStepChoice_->clear();
+  forceSumComponentChoice_->clear();
   forceSumRodChoice_->clear();
   if (!forceMethodSolved_) {
+    forceContributionLabel_->clear();
     forceSumTable_->setRowCount(0);
     return;
   }
   const auto units = mohr::document_force_method_units(*document_);
+  const auto components = mohr::document_force_method_components(*document_);
+  const auto contributionStage = [](int stage) { return stage == 2 ? 3 : stage == 5 ? 8 : 9; };
+  int defaultSumComponent = 0;
+  bool foundSumComponent = false;
+  for (const auto &component : components) {
+    const int stage = contributionStage(component.stage);
+    forceContributionComponentChoice_->addItem(qs(component.label), stage);
+    forceSumComponentChoice_->addItem(qs(component.label), stage == 3 ? 4 : stage == 8 ? 10 : 11);
+    if (!foundSumComponent)
+      for (std::size_t index = 0; index < units.size(); ++index)
+        if (mohr::document_force_method_redundant_component(*document_, stage, index) != 0.0) {
+          defaultSumComponent = forceSumComponentChoice_->count() - 1;
+          foundSumComponent = true;
+          break;
+        }
+  }
+  forceSumComponentChoice_->setCurrentIndex(defaultSumComponent);
   forceSumStepChoice_->addItem(tr("Грузовая Mₚ"));
   for (std::size_t index = 0; index < units.size(); ++index) {
-    auto *page = new QWidget;
-    auto *layout = new QVBoxLayout(page);
-    auto *label = new QLabel;
-    label->setWordWrap(true);
-    layout->addWidget(label);
-    auto *view = new FrameView;
-    view->setDiagramOnly(true);
-    view->setUseLocalAxesForDiagram(true);
-    view->setShowValues(showValues_);
-    view->setColors(colors_);
-    layout->addWidget(view, 1);
-    forceMethodTabs_->insertTab(forceMethodTabs_->indexOf(forceSumPage_), page,
-      tr("X%1·M%1").arg(index + 1));
-    forceContributionPages_.append(page);
-    forceContributionViews_.append(view);
-    forceContributionLabels_.append(label);
+    forceContributionUnitChoice_->addItem(
+      tr("X%1 — %2").arg(equationSubscript(index + 1), qs(units[index])),
+      static_cast<int>(index));
     forceSumStepChoice_->addItem(tr("Mₚ + первые %1 вкладов").arg(index + 1));
   }
+  forceContributionUnitChoice_->setCurrentIndex(units.size() == 0 ? -1 : 0);
+  int defaultContribution = 0;
+  for (int index = 0; index < forceContributionComponentChoice_->count(); ++index)
+    if (units.size() != 0 && mohr::document_force_method_redundant_component(
+        *document_, forceContributionComponentChoice_->itemData(index).toInt(), 0) != 0.0) {
+      defaultContribution = index;
+      break;
+    }
+  forceContributionComponentChoice_->setCurrentIndex(defaultContribution);
   const auto rods = mohr::document_rods(*document_);
   const auto nodes = mohr::document_nodes(*document_);
   for (const auto &rod : rods) {
@@ -2259,36 +2468,44 @@ void MainWindow::refreshForceMethodSumTable() {
     if (forceSumTable_) forceSumTable_->setRowCount(0);
     return;
   }
-  const auto values = mohr::document_force_method_redundants(*document_);
+  const auto units = mohr::document_force_method_units(*document_);
+  const int sumStage = forceSumComponentChoice_->currentData().toInt();
+  const int contributionStage = sumStage == 4 ? 3 : sumStage == 10 ? 8 : 9;
+  const int finalStage = sumStage == 4 ? 2 : sumStage == 10 ? 5 : 6;
   const int rod = forceSumRodChoice_->currentData().toInt();
   const double t = forceSumPosition_->value();
   const int side = forceSumSideChoice_->currentIndex();
-  forceSumTable_->setRowCount(static_cast<int>(values.size()) + 2);
+  const bool educational = forceEducational_->isChecked();
+  forceSumTable_->setRowCount(static_cast<int>(units.size()) + 2);
   try {
-    const double primary = mohr::document_force_method_ordinate(*document_, 4, 0, 0, rod, t, side);
-    put(forceSumTable_, 0, 0, tr("Грузовая Mₚ"));
-    put(forceSumTable_, 0, 1, fmt(primary, displayDecimals_));
+    const double primary = mohr::document_force_method_ordinate(*document_, sumStage, 0, 0, rod, t, side);
+    put(forceSumTable_, 0, 0, sumStage == 4 ? tr("Грузовая Mₚ") : tr("Начало: 0"));
+    put(forceSumTable_, 0, 1, coefficientFmt(primary, displayDecimals_, educational));
     put(forceSumTable_, 0, 2, {});
-    put(forceSumTable_, 0, 3, fmt(primary, displayDecimals_));
-    put(forceSumTable_, 0, 4, fmt(primary, displayDecimals_));
-    for (std::size_t index = 0; index < values.size(); ++index) {
+    put(forceSumTable_, 0, 3, coefficientFmt(primary, displayDecimals_, educational));
+    put(forceSumTable_, 0, 4, coefficientFmt(primary, displayDecimals_, educational));
+    for (std::size_t index = 0; index < units.size(); ++index) {
       const int row = static_cast<int>(index) + 1;
       const double unit = mohr::document_force_method_ordinate(*document_, 1, index, 0, rod, t, side);
-      const double contribution = mohr::document_force_method_ordinate(*document_, 3, index, 0, rod, t, side);
-      const double partial = mohr::document_force_method_ordinate(*document_, 4, index + 1, 0, rod, t, side);
+      const double value = mohr::document_force_method_redundant_component(
+        *document_, contributionStage, index);
+      const double contribution = mohr::document_force_method_ordinate(
+        *document_, contributionStage, index, 0, rod, t, side);
+      const double partial = mohr::document_force_method_ordinate(
+        *document_, sumStage, index + 1, 0, rod, t, side);
       put(forceSumTable_, row, 0, tr("X%1·M%1").arg(index + 1));
-      put(forceSumTable_, row, 1, fmt(unit, displayDecimals_));
-      put(forceSumTable_, row, 2, fmt(values[index], displayDecimals_));
-      put(forceSumTable_, row, 3, fmt(contribution, displayDecimals_));
-      put(forceSumTable_, row, 4, fmt(partial, displayDecimals_));
+      put(forceSumTable_, row, 1, coefficientFmt(unit, displayDecimals_, educational));
+      put(forceSumTable_, row, 2, coefficientFmt(value, displayDecimals_, educational));
+      put(forceSumTable_, row, 3, coefficientFmt(contribution, displayDecimals_, educational));
+      put(forceSumTable_, row, 4, coefficientFmt(partial, displayDecimals_, educational));
     }
-    const int last = static_cast<int>(values.size()) + 1;
-    const double finalValue = mohr::document_force_method_ordinate(*document_, 2, 0, 0, rod, t, side);
-    put(forceSumTable_, last, 0, tr("Итоговая M"));
+    const int last = static_cast<int>(units.size()) + 1;
+    const double finalValue = mohr::document_force_method_ordinate(*document_, finalStage, 0, 0, rod, t, side);
+    put(forceSumTable_, last, 0, sumStage == 4 ? tr("Итоговая M") : tr("Итоговый коэффициент M"));
     put(forceSumTable_, last, 1, {});
     put(forceSumTable_, last, 2, {});
     put(forceSumTable_, last, 3, {});
-    put(forceSumTable_, last, 4, fmt(finalValue, displayDecimals_));
+    put(forceSumTable_, last, 4, coefficientFmt(finalValue, displayDecimals_, educational));
   } catch (const std::exception &error) {
     forceSumTable_->setRowCount(0);
     statusBar()->showMessage(QString::fromUtf8(error.what()), 10000);
@@ -2296,16 +2513,31 @@ void MainWindow::refreshForceMethodSumTable() {
 }
 
 void MainWindow::refreshForceMethodViews() {
+  forceMethodTabs_->setTabVisible(forceMethodTabs_->indexOf(forceThermalDetails_),
+                                  forceThermal_->isChecked());
+  forceMethodTabs_->setTabVisible(forceMethodTabs_->indexOf(forceKinematicDetails_),
+                                  forceKinematic_->isChecked());
+  forceMethodTabs_->setTabVisible(forceMethodTabs_->indexOf(forceLoadPage_),
+                                  forceForce_->isChecked());
   if (!forceMethodSolved_) {
-    if (!forceContributionPages_.isEmpty()) rebuildForceMethodContributionTabs();
+    if (forceContributionUnitChoice_->count() > 0) rebuildForceMethodContributionChoices();
     const QString pending = tr("Результат не рассчитан для текущего выбора основной системы.");
+    forceEquationSystem_->setPlainText(pending);
+    forceUnknowns_->setPlainText(pending);
     forceEquations_->setPlainText(pending);
     forceProducts_->setPlainText(pending);
+    forceThermalDetails_->setPlainText(pending);
+    forceKinematicDetails_->setPlainText(pending);
     forceChecks_->setPlainText(pending);
   }
   for (int index = 9; index < 14; ++index) views_[index]->beginUpdate();
+  forceUnitSchemeView_->beginUpdate();
   forceSumView_->beginUpdate();
-  for (auto *view : forceContributionViews_) view->beginUpdate();
+  forceContributionView_->beginUpdate();
+  for (int index = 11; index < 14; ++index)
+    views_[index]->setEducationalRounding(forceEducational_->isChecked());
+  forceSumView_->setEducationalRounding(forceEducational_->isChecked());
+  forceContributionView_->setEducationalRounding(forceEducational_->isChecked());
   const auto originalNodes = mohr::document_nodes(*document_);
   const auto originalRods = mohr::document_rods(*document_);
   QSet<QString> selectedMemberCuts;
@@ -2349,9 +2581,17 @@ void MainWindow::refreshForceMethodViews() {
   for (const auto &node : originalNodes) schemeNodes.append(node);
   for (const auto &rod : originalRods) schemeRods.append(rod);
   setGeometry(views_[9], schemeNodes, schemeRods);
-  views_[9]->setLoads(schemeNodes, schemeRods);
+  auto visibleNodes = schemeNodes;
+  auto visibleRods = schemeRods;
+  if (!forceForce_->isChecked()) {
+    for (auto &node : visibleNodes) node.fx = node.fy = node.mz = 0.0;
+    for (auto &rod : visibleRods) rod.qx = rod.qy = 0.0;
+  }
+  views_[9]->setLoads(visibleNodes, visibleRods);
+  views_[9]->setTemperatures(showTemperatures_ ? schemeRods : QVector<mohr::RodDto>());
   QVector<mohr::PointLoadDto> pointLoads;
-  for (const auto &load : mohr::document_point_loads(*document_)) pointLoads.append(load);
+  if (forceForce_->isChecked())
+    for (const auto &load : mohr::document_point_loads(*document_)) pointLoads.append(load);
   views_[9]->setPointLoads(pointLoads);
   if (forceMethodSolved_) {
     QVector<mohr::ReactionDto> finalReactions;
@@ -2379,6 +2619,7 @@ void MainWindow::refreshForceMethodViews() {
       }
     }
     setGeometry(views_[10], visualPrimaryNodes, primaryRods);
+    setGeometry(forceUnitSchemeView_, visualPrimaryNodes, primaryRods);
     views_[10]->setLoads(visualPrimaryNodes, primaryRods);
     QVector<mohr::PointLoadDto> primaryPointLoads;
     for (const auto &load : mohr::document_force_method_point_loads(*document_))
@@ -2389,48 +2630,79 @@ void MainWindow::refreshForceMethodViews() {
       primaryReactions.append(reaction);
     views_[10]->setReactions(primaryReactions, reactionActual_, displayDecimals_);
     const int unit = std::max(0, forceUnitChoice_->currentIndex());
+    const bool summedUnits = unit == forceUnitChoice_->count() - 1;
     QVector<mohr::NodeDto> unitNodes;
-    for (const auto &node : mohr::document_force_method_nodes(*document_, unit)) unitNodes.append(node);
-    views_[12]->setLoads(unitNodes, primaryRods);
+    for (const auto &node : mohr::document_force_method_nodes(
+           *document_, summedUnits ? -3 : unit)) unitNodes.append(node);
+    auto unitRods = primaryRods;
+    for (auto &rod : unitRods) rod.qx = rod.qy = 0.0;
+    forceUnitSchemeView_->setLoads(unitNodes, unitRods);
+    QVector<mohr::ReactionDto> unitReactions;
+    for (const auto &reaction : mohr::document_force_method_reactions(
+           *document_, summedUnits ? 7 : 1, summedUnits ? 0 : unit))
+      unitReactions.append(reaction);
+    forceUnitSchemeView_->setReactions(unitReactions, reactionActual_, displayDecimals_);
+    views_[12]->setLoads({}, {});
     for (const auto &[viewIndex, stage, field] : {
       std::tuple{11, 0, forceLoadDiagramChoice_->currentIndex()},
-      std::tuple{12, 1, forceDiagramChoice_->currentIndex()},
-      std::tuple{13, 2, forceFinalDiagramChoice_->currentIndex()}}) {
+      std::tuple{12, summedUnits ? 7 : 1, forceDiagramChoice_->currentIndex()},
+      std::tuple{13, forceFinalComponentChoice_->currentData().toInt(),
+                 forceFinalDiagramChoice_->currentIndex()}}) {
       QVector<mohr::CurvePointDto> curve;
-      for (const auto &point : mohr::document_force_method_curve(*document_, stage, unit, field))
+      for (const auto &point : mohr::document_force_method_curve(
+             *document_, stage, summedUnits && stage == 7 ? 0 : unit, field))
         curve.append(point);
       auto *view = views_[viewIndex];
       view->setDiagramPositiveAlongLocalY(field != 0);
-      view->setDiagram(curve, QStringList{"M", "N", "Q"}.value(field),
+      view->setDiagram(curve, summedUnits && stage == 7
+        ? QStringList{"ΣMᵢ", "ΣNᵢ", "ΣQᵢ"}.value(field)
+        : QStringList{"M", "N", "Q"}.value(field),
         colors_.diagrams, displayDecimals_);
     }
-    for (int index = 0; index < forceContributionViews_.size(); ++index) {
-      auto *view = forceContributionViews_[index];
-      setGeometry(view, schemeNodes, schemeRods);
+    const int contributionIndex = forceContributionUnitChoice_->currentData().toInt();
+    if (forceContributionUnitChoice_->currentIndex() >= 0) {
+      setGeometry(forceContributionView_, schemeNodes, schemeRods);
+      const int stage = forceContributionComponentChoice_->currentData().toInt();
       QVector<mohr::CurvePointDto> curve;
-      for (const auto &point : mohr::document_force_method_curve(*document_, 3, index, 0))
+      for (const auto &point : mohr::document_force_method_curve(
+             *document_, stage, contributionIndex, 0))
         curve.append(point);
-      view->setDiagramPositiveAlongLocalY(false);
-      view->setDiagram(curve, tr("X%1·M%1").arg(index + 1),
-                       colors_.diagrams, displayDecimals_);
+      forceContributionView_->setDiagramPositiveAlongLocalY(false);
+      forceContributionView_->setDiagram(curve,
+        tr("M%1X%1").arg(equationSubscript(contributionIndex + 1)),
+        colors_.diagrams, displayDecimals_);
+      const double value = mohr::document_force_method_redundant_component(
+        *document_, stage, contributionIndex);
+      forceContributionLabel_->setText(
+        forceUnknownExpression(*document_, contributionIndex, displayDecimals_,
+                               forceEducational_->isChecked())
+        + tr("\nПоказана часть M%1X%1: %2 = %3. %4")
+            .arg(equationSubscript(contributionIndex + 1),
+                 forceContributionComponentChoice_->currentText(),
+                 coefficientFmt(value, displayDecimals_, forceEducational_->isChecked()),
+                 qs(mohr::document_force_method_units(*document_)[contributionIndex])));
     }
     setGeometry(forceSumView_, schemeNodes, schemeRods);
+    const int sumStage = forceSumComponentChoice_->currentData().toInt();
+    forceSumStepChoice_->setItemText(0, sumStage == 4 ? tr("Грузовая Mₚ") : tr("Начало: 0"));
+    for (int index = 1; index < forceSumStepChoice_->count(); ++index)
+      forceSumStepChoice_->setItemText(index, sumStage == 4
+        ? tr("Mₚ + первые %1 вкладов").arg(index)
+        : tr("Первые %1 коэффициентов").arg(index));
     const int step = std::max(0, forceSumStepChoice_->currentIndex());
-    if (step == forceContributionViews_.size())
+    if (step == forceContributionUnitChoice_->count())
       forceSumView_->setCutRods(QVector<bool>(schemeRods.size(), false));
     QVector<mohr::CurvePointDto> sumCurve;
-    for (const auto &point : mohr::document_force_method_curve(*document_, 4, step, 0))
+    for (const auto &point : mohr::document_force_method_curve(*document_, sumStage, step, 0))
       sumCurve.append(point);
     forceSumView_->setDiagramPositiveAlongLocalY(false);
-    forceSumView_->setDiagram(sumCurve, tr("Mₚ + ΣXᵢMᵢ"),
+    forceSumView_->setDiagram(sumCurve, sumStage == 4 ? tr("Mₚ + ΣXᵢMᵢ") : tr("ΣXᵢMᵢ: коэффициент"),
                               colors_.diagrams, displayDecimals_);
-    const auto units = mohr::document_force_method_units(*document_);
-    const auto values = mohr::document_force_method_redundants(*document_);
-    for (int index = 0; index < forceContributionLabels_.size()
-         && index < static_cast<int>(units.size()) && index < static_cast<int>(values.size()); ++index)
-      forceContributionLabels_[index]->setText(
-        tr("X%1 = %2 · %3. Показана эпюра X%1·M%1.")
-          .arg(index + 1).arg(fmt(values[index], displayDecimals_)).arg(qs(units[index])));
+    QStringList unknowns;
+    for (int index = 0; index < forceContributionUnitChoice_->count(); ++index)
+      unknowns << forceUnknownExpression(*document_, index, displayDecimals_,
+                                          forceEducational_->isChecked());
+    forceUnknowns_->setPlainText(unknowns.join(QLatin1Char('\n')));
   } else {
     views_[9]->setReactions({}, reactionActual_, displayDecimals_);
     auto previewNodes = schemeNodes;
@@ -2448,8 +2720,10 @@ void MainWindow::refreshForceMethodViews() {
     }
     int displayedCuts = 0;
     for (int row = 0; row < forceHingeTable_->rowCount(); ++row) {
-      auto *entry = qobject_cast<QLineEdit *>(forceHingeTable_->cellWidget(row, 2));
-      if (!entry || entry->text().trimmed().isEmpty()) continue;
+      auto *enabled = qobject_cast<QCheckBox *>(forceHingeTable_->cellWidget(row, 2));
+      auto *entry = qobject_cast<QLineEdit *>(forceHingeTable_->cellWidget(row, 3));
+      if (!enabled || !enabled->isChecked() || !entry || entry->text().trimmed().isEmpty())
+        continue;
       const QString id = cell(forceHingeTable_, row, 0);
       int source = -1;
       for (int i = 0; i < previewNodes.size(); ++i)
@@ -2534,17 +2808,23 @@ void MainWindow::refreshForceMethodViews() {
       views_[index]->setDiagram({}, QString(), colors_.diagrams, displayDecimals_);
       if (index == 12) views_[index]->setLoads({}, {});
     }
+    setGeometry(forceUnitSchemeView_, schemeNodes, schemeRods);
+    forceUnitSchemeView_->setLoads({}, {});
+    forceUnitSchemeView_->setReactions({}, reactionActual_, displayDecimals_);
     setGeometry(forceSumView_, schemeNodes, schemeRods);
     forceSumView_->setDiagram({}, QString(), colors_.diagrams, displayDecimals_);
+    setGeometry(forceContributionView_, schemeNodes, schemeRods);
+    forceContributionView_->setDiagram({}, QString(), colors_.diagrams, displayDecimals_);
+    forceContributionLabel_->clear();
   }
   for (int index = 9; index < 14; ++index) views_[index]->endUpdate();
+  forceUnitSchemeView_->setColors(colors_);
+  forceUnitSchemeView_->endUpdate();
   forceSumView_->setColors(colors_);
   forceSumView_->setShowValues(showValues_);
   forceSumView_->endUpdate();
-  for (auto *view : forceContributionViews_) {
-    view->setColors(colors_);
-    view->setShowValues(showValues_);
-    view->endUpdate();
-  }
+  forceContributionView_->setColors(colors_);
+  forceContributionView_->setShowValues(showValues_);
+  forceContributionView_->endUpdate();
   refreshForceMethodSumTable();
 }

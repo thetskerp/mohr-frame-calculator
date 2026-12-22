@@ -1,8 +1,10 @@
 #include "geometry_editor.h"
 
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QAbstractSpinBox>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHeaderView>
@@ -72,6 +74,13 @@ QComboBox *supportCell(QTableWidget *table, int row, int support) {
   table->setCellWidget(row, PointSupport, box);
   return box;
 }
+QPushButton *rowButton(const QString &label, const QString &hint) {
+  auto *button = new QPushButton(label);
+  button->setMinimumSize(44, 40);
+  button->setToolTip(hint);
+  button->setStyleSheet("font-size: 22px; font-weight: bold;");
+  return button;
+}
 }
 
 GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
@@ -95,10 +104,18 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
   pointRow->addWidget(new QLabel(tr("Количество точек:")));
   pointCount_ = new QSpinBox;
   pointCount_->setRange(0, 200);
+  pointCount_->setButtonSymbols(QAbstractSpinBox::NoButtons);
+  pointCount_->setReadOnly(true);
+  pointCount_->setFocusPolicy(Qt::NoFocus);
   pointRow->addWidget(pointCount_);
+  auto *addPoint = rowButton("+", tr("Добавить точку"));
+  auto *removePoint = rowButton(QString::fromUtf8("−"), tr("Удалить выбранную точку"));
+  pointRow->addWidget(addPoint);
+  pointRow->addWidget(removePoint);
   pointRow->addStretch();
   pointLayout->addLayout(pointRow);
   points_ = new QTableWidget;
+  points_->setSelectionBehavior(QAbstractItemView::SelectRows);
   points_->setColumnCount(8);
   points_->setHorizontalHeaderLabels({tr("Точка"), "X", "Y", tr("Опора"),
     tr("Нормаль, °"), "Fx", "Fy", "Mz"});
@@ -107,6 +124,12 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
   points_->setColumnWidth(PointSupport, 190);
   points_->setMinimumHeight(230);
   pointLayout->addWidget(points_);
+  connect(addPoint, &QPushButton::clicked, this, [this] {
+    if (pointCount_->value() < pointCount_->maximum()) pointCount_->setValue(pointCount_->value() + 1);
+  });
+  connect(removePoint, &QPushButton::clicked, this, [this] {
+    if (points_->currentRow() >= 0) removePointRow(points_->currentRow());
+  });
   layout->addWidget(pointGroup);
 
   auto *rodGroup = new QGroupBox(tr("2. Стержни"));
@@ -115,10 +138,18 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
   rodRow->addWidget(new QLabel(tr("Количество стержней:")));
   rodCount_ = new QSpinBox;
   rodCount_->setRange(0, 300);
+  rodCount_->setButtonSymbols(QAbstractSpinBox::NoButtons);
+  rodCount_->setReadOnly(true);
+  rodCount_->setFocusPolicy(Qt::NoFocus);
   rodRow->addWidget(rodCount_);
+  auto *addRod = rowButton("+", tr("Добавить стержень"));
+  auto *removeRod = rowButton(QString::fromUtf8("−"), tr("Удалить выбранный стержень"));
+  rodRow->addWidget(addRod);
+  rodRow->addWidget(removeRod);
   rodRow->addStretch();
   rodLayout->addLayout(rodRow);
   rods_ = new QTableWidget;
+  rods_->setSelectionBehavior(QAbstractItemView::SelectRows);
   rods_->setColumnCount(13);
   rods_->setHorizontalHeaderLabels({tr("Стержень"), tr("Начало"), tr("Конец"),
     "h", tr("Шарнир в начале"), tr("Шарнир в конце"),
@@ -127,6 +158,12 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
   rods_->horizontalHeader()->setDefaultSectionSize(95);
   rods_->setMinimumHeight(250);
   rodLayout->addWidget(rods_);
+  connect(addRod, &QPushButton::clicked, this, [this] {
+    if (rodCount_->value() < rodCount_->maximum()) rodCount_->setValue(rodCount_->value() + 1);
+  });
+  connect(removeRod, &QPushButton::clicked, this, [this] {
+    if (rods_->currentRow() >= 0) removeRodRow(rods_->currentRow());
+  });
   layout->addWidget(rodGroup);
   auto *loadGroup = new QGroupBox(tr("3. Сосредоточенные нагрузки на стержнях"));
   auto *loadLayout = new QVBoxLayout(loadGroup);
@@ -170,6 +207,8 @@ GeometryEditor::GeometryEditor(mohr::Document &document, QWidget *parent)
   const auto rods = mohr::document_rods(document_);
   originalPointCount_ = static_cast<int>(nodes.size());
   originalRodCount_ = static_cast<int>(rods.size());
+  for (int row = 0; row < originalPointCount_; ++row) originalPointIndices_.append(row);
+  for (int row = 0; row < originalRodCount_; ++row) originalRodIndices_.append(row);
   pointCount_->setValue(originalPointCount_);
   points_->setRowCount(originalPointCount_);
   for (int row = 0; row < originalPointCount_; ++row) {
@@ -275,9 +314,13 @@ void GeometryEditor::updateRodSelectors() {
       if (!combo) {
         combo = new QComboBox;
         rods_->setCellWidget(row, column, combo);
-        connect(combo, &QComboBox::currentIndexChanged, this, [this,row](int) {
+        connect(combo, &QComboBox::currentIndexChanged, this, [this,combo](int) {
           if (updating_) return;
-          updateGeneratedName(row);
+          for (int current = 0; current < rods_->rowCount(); ++current)
+            if (endpoint(current, 1) == combo || endpoint(current, 2) == combo) {
+              updateGeneratedName(current);
+              break;
+            }
           refreshPreview();
         });
       }
@@ -339,7 +382,9 @@ void GeometryEditor::resizePoints(int count) {
     if (parseNumber(cell(points_,row,1),x)) maxX = std::max(maxX,x);
   }
   points_->setRowCount(count);
+  originalPointIndices_.resize(count);
   for (int row = old; row < count; ++row) {
+    originalPointIndices_[row] = -1;
     QString id;
     for (int candidate = 0;; ++candidate) {
       id = excelName(candidate);
@@ -384,7 +429,9 @@ void GeometryEditor::resizeRods(int count) {
   updating_ = true;
   rods_->setRowCount(count);
   generatedNames_.resize(count);
+  originalRodIndices_.resize(count);
   for (int row = old; row < count; ++row) {
+    originalRodIndices_[row] = -1;
     generatedNames_[row] = true;
     put(rods_,row,RodHeight,"0.5");
     checkCell(rods_,row,RodHingeStart,false);
@@ -411,6 +458,7 @@ void GeometryEditor::resizeRods(int count) {
     if (selectedStart < 0) {
       rods_->setRowCount(row);
       generatedNames_.resize(row);
+      originalRodIndices_.resize(row);
       const QSignalBlocker block(rodCount_);
       rodCount_->setValue(row);
       message_->setText(tr("Все пары точек уже соединены стержнями."));
@@ -443,6 +491,78 @@ void GeometryEditor::resizeLoads(int count) {
       put(loads_, row, column, column == 1 ? "0.5" : "0");
   updateLoadSelectors();
   updating_ = false;
+  message_->clear();
+  refreshPreview();
+}
+void GeometryEditor::removeRodRow(int row, bool confirm) {
+  if (row < 0 || row >= rods_->rowCount()) return;
+  int attachedLoads = 0;
+  for (int load = 0; load < loads_->rowCount(); ++load) {
+    auto *selector = qobject_cast<QComboBox*>(loads_->cellWidget(load, 0));
+    if (selector && selector->currentIndex() == row) ++attachedLoads;
+  }
+  if (confirm && attachedLoads > 0 && QMessageBox::question(this, tr("Удалить стержень"),
+      tr("Вместе со стержнем будут удалены %1 сосредоточенных нагрузок. Продолжить?")
+        .arg(attachedLoads)) != QMessageBox::Yes) return;
+  const bool wasUpdating = updating_;
+  updating_ = true;
+  for (int load = loads_->rowCount()-1; load >= 0; --load) {
+    auto *selector = qobject_cast<QComboBox*>(loads_->cellWidget(load, 0));
+    if (selector && selector->currentIndex() == row) loads_->removeRow(load);
+  }
+  QVector<int> loadRods;
+  for (int load = 0; load < loads_->rowCount(); ++load)
+    loadRods.append(qobject_cast<QComboBox*>(loads_->cellWidget(load, 0))->currentIndex());
+  rods_->removeRow(row);
+  generatedNames_.removeAt(row);
+  originalRodIndices_.removeAt(row);
+  {
+    const QSignalBlocker block(rodCount_);
+    rodCount_->setValue(rods_->rowCount());
+  }
+  {
+    const QSignalBlocker block(loadCount_);
+    loadCount_->setValue(loads_->rowCount());
+  }
+  updateLoadSelectors();
+  for (int load = 0; load < loads_->rowCount(); ++load)
+    qobject_cast<QComboBox*>(loads_->cellWidget(load, 0))->setCurrentIndex(
+      loadRods[load] > row ? loadRods[load]-1 : loadRods[load]);
+  updating_ = wasUpdating;
+  message_->clear();
+  refreshPreview();
+}
+void GeometryEditor::removePointRow(int row) {
+  if (row < 0 || row >= points_->rowCount()) return;
+  QVector<int> attachedRods;
+  for (int rod = 0; rod < rods_->rowCount(); ++rod)
+    if (endpoint(rod, 1)->currentIndex() == row || endpoint(rod, 2)->currentIndex() == row)
+      attachedRods.append(rod);
+  if (!attachedRods.isEmpty() && QMessageBox::question(this, tr("Удалить точку"),
+      tr("Вместе с точкой будут удалены %1 примыкающих стержней и их нагрузки. Продолжить?")
+        .arg(attachedRods.size())) != QMessageBox::Yes) return;
+  for (int index = attachedRods.size()-1; index >= 0; --index)
+    removeRodRow(attachedRods[index], false);
+  QVector<QPair<int, int>> endpoints;
+  for (int rod = 0; rod < rods_->rowCount(); ++rod)
+    endpoints.append({endpoint(rod, 1)->currentIndex(), endpoint(rod, 2)->currentIndex()});
+  const bool wasUpdating = updating_;
+  updating_ = true;
+  points_->removeRow(row);
+  originalPointIndices_.removeAt(row);
+  {
+    const QSignalBlocker block(pointCount_);
+    pointCount_->setValue(points_->rowCount());
+  }
+  updateRodSelectors();
+  for (int rod = 0; rod < rods_->rowCount(); ++rod) {
+    endpoint(rod, 1)->setCurrentIndex(endpoints[rod].first > row
+      ? endpoints[rod].first-1 : endpoints[rod].first);
+    endpoint(rod, 2)->setCurrentIndex(endpoints[rod].second > row
+      ? endpoints[rod].second-1 : endpoints[rod].second);
+    updateGeneratedName(rod);
+  }
+  updating_ = wasUpdating;
   message_->clear();
   refreshPreview();
 }
@@ -523,6 +643,7 @@ void GeometryEditor::accept() {
       return;
     }
     mohr::GeometryNodeDto item;
+    item.source_index = originalPointIndices_[row];
     item.id = utf8(pointName(row)); item.x = x; item.y = y;
     const auto *support = qobject_cast<QComboBox*>(points_->cellWidget(row, PointSupport));
     item.support = support ? support->currentIndex() : 0;
@@ -542,6 +663,7 @@ void GeometryEditor::accept() {
       return;
     }
     mohr::GeometryRodDto item;
+    item.source_index = originalRodIndices_[row];
     item.id = utf8(cell(rods_,row,0));
     item.start = endpoint(row,1)->currentIndex();
     item.end = endpoint(row,2)->currentIndex();

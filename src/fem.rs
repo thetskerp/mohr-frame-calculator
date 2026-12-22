@@ -300,14 +300,10 @@ impl FemResult {
             }
         }
         let mut updated = rounded.apply_to_model(model, input)?;
-        for support in &mut updated.supports {
-            support.unit_x_reaction =
-                round_for_calculation(support.unit_x_reaction, Some(decimals));
-            support.unit_y_reaction =
-                round_for_calculation(support.unit_y_reaction, Some(decimals));
-            support.unit_rotation_reaction =
-                round_for_calculation(support.unit_rotation_reaction, Some(decimals));
-        }
+        // Кинематический расчёт округляет произведения R·c до 0,00001.
+        // Реакции единичных систем нельзя предварительно обрезать до общей
+        // точности эпюр (обычно 0,01), иначе малые перемещения теряются.
+        updated.supports = self.kinematic_supports(model, input)?;
         Ok(updated)
     }
 
@@ -2079,6 +2075,11 @@ mod tests {
             + result.units[0].result.reactions[1][1])
             / 2.0_f64.sqrt();
         near(support.unit_x_reaction, expected);
+        let rounded = result
+            .apply_to_model_with_rounding(&model, &input, Some(2))
+            .unwrap();
+        let rounded_support = rounded.supports.iter().find(|s| s.node == 1).unwrap();
+        near(rounded_support.unit_x_reaction, expected);
     }
 
     #[test]

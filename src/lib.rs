@@ -741,7 +741,7 @@ pub fn calculate_kinematic_displacement_components(
     calculate_kinematic_displacement_components_with_rounding(model, None)
 }
 
-/// Учебный режим использует округлённые копии реакций и смещений опор.
+/// Округляет отдельные произведения −R·c и их сумму; множители сохраняет точно.
 pub fn calculate_kinematic_displacement_components_with_rounding(
     model: &StructuralModel,
     decimals: Option<u8>,
@@ -752,8 +752,8 @@ pub fn calculate_kinematic_displacement_components_with_rounding(
             .supports
             .iter()
             .map(|support| {
-                let reaction = round_for_calculation(select(support), decimals);
-                let displacement = round_for_calculation(support.displacement, decimals);
+                let reaction = select(support);
+                let displacement = support.displacement;
                 KinematicContribution {
                     node_id: model.nodes[support.node].id.clone(),
                     direction: support.direction,
@@ -2508,6 +2508,14 @@ mod tests {
         assert_eq!(result.rotation.total, -2.0);
         assert_eq!(result.horizontal.contributions.len(), 2);
         assert_eq!(result.horizontal.contributions[1].value, 0.0);
+        let mut tiny = model.clone();
+        tiny.supports[0].unit_x_reaction = 0.000004;
+        tiny.supports[0].displacement = 10.0;
+        tiny.supports[1].displacement = 0.0;
+        let rounded =
+            calculate_kinematic_displacement_components_with_rounding(&tiny, Some(5)).unwrap();
+        assert!((rounded.horizontal.total + 0.00004).abs() < 1e-12);
+        assert_eq!(rounded.horizontal.contributions[0].unit_reaction, 0.000004);
         let mut duplicate = model;
         duplicate.supports[1].direction = SupportDirection::Horizontal;
         assert!(duplicate.validate().unwrap_err().contains("задано дважды"));

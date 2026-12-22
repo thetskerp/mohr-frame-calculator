@@ -517,6 +517,9 @@ mod tests {
             educational_rounding: true,
             check_symmetry: true,
             include_axial: false,
+            include_force: true,
+            include_thermal: false,
+            include_kinematic: false,
         });
         let file = ProjectFileV2 {
             format: PROJECT_FORMAT_ID.into(),

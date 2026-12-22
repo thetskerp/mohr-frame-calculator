@@ -95,14 +95,25 @@ struct DiagramHoverSample {
   double value;
 };
 
+static QString diagramNumber(double value, int decimals, bool educationalRounding) {
+  if (educationalRounding)
+    return QString::number(std::abs(value) < 0.005 ? 0.0 : value, 'f', 2);
+  const double halfUnit = 0.5 * std::pow(10.0, -decimals);
+  return value != 0.0 && std::abs(value) < halfUnit
+    ? QString::number(value, 'g', 5)
+    : QString::number(value, 'f', decimals);
+}
+
 class DiagramCurveItem final : public QGraphicsPathItem {
 public:
   DiagramCurveItem(const QPainterPath &path, QVector<DiagramHoverSample> samples,
                    QString rod, QString field, double length, bool localAxisFromEnd,
-                   int decimals, std::function<double(double)> exactValue)
+                   int decimals, bool educationalRounding,
+                   std::function<double(double)> exactValue)
       : QGraphicsPathItem(path), samples_(std::move(samples)), rod_(std::move(rod)),
         field_(std::move(field)), length_(length), localAxisFromEnd_(localAxisFromEnd),
-        decimals_(decimals), exactValue_(std::move(exactValue)) {
+        decimals_(decimals), educationalRounding_(educationalRounding),
+        exactValue_(std::move(exactValue)) {
     setAcceptHoverEvents(true);
     setAcceptedMouseButtons(Qt::NoButton);
     setZValue(5);
@@ -140,11 +151,10 @@ protected:
         if (std::isfinite(exact)) value = exact;
       }
       const double x = (localAxisFromEnd_ ? 1.0-t : t)*length_;
-      if (std::abs(value) < 0.5 * std::pow(10.0, -decimals_)) value = 0.0;
       QToolTip::showText(event->screenPos(),
         QString("%1 · %2\nx = %3\n%2 = %4")
-          .arg(rod_, field_, QString::number(x, 'f', decimals_),
-               QString::number(value, 'f', decimals_)));
+          .arg(rod_, field_, QString::number(x, 'f', educationalRounding_ ? 2 : decimals_),
+               diagramNumber(value, decimals_, educationalRounding_)));
     }
     QGraphicsPathItem::hoverMoveEvent(event);
   }
@@ -161,6 +171,7 @@ private:
   double length_;
   bool localAxisFromEnd_;
   int decimals_;
+  bool educationalRounding_;
   std::function<double(double)> exactValue_;
 };
 
@@ -221,6 +232,10 @@ void FrameView::setTemperatures(const QVector<mohr::RodDto> &rods) {
   temperatures_ = rods; if (!batching_) redraw();
 }
 void FrameView::setDiagramHeight(double height) { diagramHeight_ = height; if (!batching_) redraw(); }
+void FrameView::setEducationalRounding(bool enabled) {
+  educationalRounding_ = enabled;
+  if (!batching_) redraw();
+}
 void FrameView::setShowValues(bool visible) { showValues_ = visible; if (!batching_) redraw(); }
 void FrameView::setShowDimensions(bool visible) { showDimensions_ = visible; if (!batching_) redraw(); }
 void FrameView::setDiagramOnly(bool enabled) { diagramOnly_ = enabled; if (!batching_) redraw(); }
@@ -516,7 +531,7 @@ void FrameView::redraw() {
   if (!diagram_.isEmpty()) {
     double peak = 0;
     for (const auto &p : diagram_) peak = std::max(peak, std::abs(p.value));
-    const double factor = peak > 1e-12 ? 80 * diagramHeight_ / peak : 0;
+    const double factor = peak > 0.0 ? 80 * diagramHeight_ / peak : 0;
     int cursor = 0;
     while (cursor < diagram_.size()) {
       const int rod = static_cast<int>(diagram_[cursor].rod_index);
@@ -543,12 +558,10 @@ void FrameView::redraw() {
         last = p;
         const bool characteristic = std::abs(value.t) < 1e-9 ||
           std::abs(value.t - 0.5) < 1e-9 || std::abs(value.t - 1.0) < 1e-9;
-        const double roundUnit = std::pow(10.0, decimals_);
-        const double rounded = std::round(value.value * roundUnit) / roundUnit;
-        if (showValues_ && characteristic && (!reportMode_ || rounded != 0.0)) {
+        if (showValues_ && characteristic && (!reportMode_ || value.value != 0.0)) {
           scene_.addEllipse(p.x()-2, p.y()-2, 4, 4, QPen(diagramColor_), QBrush(diagramColor_));
           const QPointF outward = value.value < 0 ? -normal : normal;
-          addDiagramLabel(p, outward, QString::number(rounded, 'f', decimals_));
+          addDiagramLabel(p, outward, diagramNumber(value.value, decimals_, educationalRounding_));
         }
       }
       if (begun) {
@@ -556,7 +569,7 @@ void FrameView::redraw() {
                                          nodes_[b].y()-nodes_[a].y());
         const bool reversed = rod < localAxisFromEnd_.size() && localAxisFromEnd_[rod];
         auto *line = new DiagramCurveItem(path, std::move(hoverSamples),
-          rodNames_.value(rod), diagramTitle_, length, reversed, decimals_,
+          rodNames_.value(rod), diagramTitle_, length, reversed, decimals_, educationalRounding_,
           [this, rod](double t) {
             return diagramValueProvider_ ? diagramValueProvider_(rod, t)
               : std::numeric_limits<double>::quiet_NaN();

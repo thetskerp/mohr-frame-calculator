@@ -50,6 +50,7 @@ public:
   void setMotions(const QVector<mohr::MotionDto> &motions);
   void setTemperatures(const QVector<mohr::RodDto> &rods);
   void setDiagramHeight(double height);
+  void setEducationalRounding(bool enabled);
   void setShowValues(bool visible);
   void setShowDimensions(bool visible);
   void setDiagramOnly(bool enabled);
@@ -111,6 +112,7 @@ private:
   bool showValues_ = true;
   bool showDimensions_ = false;
   bool diagramOnly_ = false;
+  bool educationalRounding_ = false;
   bool reportMode_ = false;
   bool showLoadsOnDiagram_ = false;
   bool showLocalAxes_ = false;

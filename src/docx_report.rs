@@ -428,6 +428,19 @@ fn append_force_method_sections(
     {
         return Err("результат метода сил неполон".into());
     }
+    let mut selected_input = input.clone();
+    if !result.included_force {
+        for node in &mut selected_input.nodes {
+            node.fx = 0.0;
+            node.fy = 0.0;
+            node.mz = 0.0;
+        }
+        for member in &mut selected_input.members {
+            member.qx = 0.0;
+            member.qy = 0.0;
+            member.point_loads.clear();
+        }
+    }
     if standalone {
         body.push_str(&paragraph(
             "Расчёт плоской рамы методом сил",
@@ -448,7 +461,24 @@ fn append_force_method_sections(
         false,
     ));
     body.push_str(&paragraph(
-        "Расчёт выполнен для механических нагрузок. Температурные и кинематические воздействия в этом расчёте не учитываются.",
+        &format!(
+            "Выбранные воздействия: силовое — {}, температурное — {}, кинематическое — {}.",
+            if result.included_force {
+                "да"
+            } else {
+                "нет"
+            },
+            if result.included_thermal {
+                "да"
+            } else {
+                "нет"
+            },
+            if result.included_kinematic {
+                "да"
+            } else {
+                "нет"
+            }
+        ),
         None,
         false,
     ));
@@ -559,7 +589,7 @@ fn append_force_method_sections(
             "EI₀"
         };
         body.push_str(&paragraph(
-            &format!("При аналитической жёсткости коэффициенты податливости и свободные члены даны при общем множителе 1/{base}. Он сокращается во всех канонических уравнениях."),
+            &format!("При аналитической жёсткости коэффициенты податливости δᵢⱼ и силовые свободные члены ΔᵢP имеют общий множитель 1/{base}. Температурные и кинематические свободные члены этого множителя не имеют: после умножения уравнения на {base} их вклад записывается с множителем {base}."),
             None,
             false,
         ));
@@ -576,8 +606,8 @@ fn append_force_method_sections(
         append_method_image(
             body,
             images,
-            "Исходная схема, загружение и фактические реакции",
-            render_unified_scheme_png(model, input, physical)?,
+            "Исходная схема и численная часть реакций",
+            render_unified_scheme_png(model, &selected_input, physical)?,
         );
         if !result.section_cuts.is_empty() {
             body.push_str(&paragraph(
@@ -590,11 +620,11 @@ fn append_force_method_sections(
             body,
             stiffness_model,
             stiffness_input,
-            "Итоговые реакции опор",
+            "Итоговые реакции численного вклада",
             physical,
             None,
         );
-        append_method_global_equilibrium(body, stiffness_model, stiffness_input, physical);
+        append_method_global_equilibrium(body, model, &selected_input, physical);
     }
 
     body.push_str(&heading("2. Основная система", 1));
@@ -605,7 +635,7 @@ fn append_force_method_sections(
     ));
     if !result.cut_members.is_empty() {
         body.push_str(&paragraph(
-            "Разрезанный двухшарнирный стержень в основной и единичных системах не передаёт усилия и заменён парой равных противоположных осевых сил. В учебной основной системе принято нулевое изменение расстояния между его концами: вклад L/EA не вводится, а X допускает оба знака. Поэтому результат может отличаться от МКЭ, где этому стержню задана конечная EA.",
+            "Разрезанный двухшарнирный стержень в основной и единичных системах не передаёт усилия и заменён парой равных противоположных осевых сил. Механический вклад L/EA не вводится, а X допускает оба знака. Если на стержне задана температура, его свободное удлинение αt₀L входит в свободный член уравнения для этой пары сил. Результат может отличаться от МКЭ, где стержню задана конечная EA.",
             None,
             false,
         ));
@@ -766,17 +796,19 @@ fn append_force_method_sections(
     ));
 
     let quantities = [FemQuantity::Moment, FemQuantity::Normal, FemQuantity::Shear];
-    body.push_str(&heading("3. Грузовые эпюры основной системы", 1));
-    for quantity in quantities {
-        append_method_diagram(
-            body,
-            images,
-            &result.primary_model,
-            &result.primary_actual,
-            quantity,
-            "Грузовая система P",
-            method_diagram_override(diagrams, 0, 0, quantity),
-        )?;
+    if result.included_force {
+        body.push_str(&heading("3. Грузовые эпюры основной системы", 1));
+        for quantity in quantities {
+            append_method_diagram(
+                body,
+                images,
+                &result.primary_model,
+                &result.primary_actual,
+                quantity,
+                "Грузовая система P",
+                method_diagram_override(diagrams, 0, 0, quantity),
+            )?;
+        }
     }
 
     body.push_str(&heading("4. Единичные заменяющие системы", 1));
@@ -847,7 +879,7 @@ fn append_force_method_sections(
     ));
     if result.educational_rounding {
         body.push_str(&paragraph(
-            "В таблицах ниже δ′ᵢⱼ = EI_ref·δᵢⱼ и Δ′ᵢP = EI_ref·ΔᵢP. Уравнения записаны как Σδ′ᵢⱼXⱼ + Δ′ᵢP = 0.",
+            "В таблицах ниже δ′ᵢⱼ = EI_ref·δᵢⱼ и Δ′ᵢP = EI_ref·ΔᵢP. Температурный и кинематический свободные члены показаны отдельно.",
             None,
             false,
         ));
@@ -859,19 +891,50 @@ fn append_force_method_sections(
             .enumerate()
             .map(|(col, coefficient)| {
                 format!(
-                    "({})·X{}",
+                    "({})·{}{}",
                     method_number(*coefficient, result.educational_rounding),
+                    if result.canonical_rhs_scale == 1.0 {
+                        "X"
+                    } else {
+                        "Y"
+                    },
                     col + 1
                 )
             })
             .collect::<Vec<_>>()
             .join(" + ");
         body.push_str(&calculation_paragraph(&format!(
-            "Уравнение {}: {} + ({}) = 0.",
+            "Уравнение {}: Σδ{}j·Xj + Δ{}P + Δ{}t + Δ{}c + Δ{}t,α = 0. Вклады: Δ{}P = {}, Δ{}t = {}, Δ{}c = {}, Δ{}t,α = {}·α₀{}.",
+            row + 1,
+            row + 1, row + 1, row + 1, row + 1, row + 1,
+            row + 1, method_precise_number(result.raw_force_terms[row]),
+            row + 1, method_precise_number(result.raw_thermal_terms[row]),
+            row + 1, method_precise_number(result.raw_kinematic_terms[row]),
+            row + 1, method_precise_number(result.raw_symbolic_thermal_terms[row]),
+            result.symbolic_ei_base
+        )));
+        body.push_str(&calculation_paragraph(&format!(
+            "Численная система, строка {}: {} + ({}) = 0{}.",
             row + 1,
             formula,
-            method_number(equation.free_term, result.educational_rounding)
+            method_number(equation.free_term, result.educational_rounding),
+            if result.canonical_rhs_scale == 1.0 {
+                String::new()
+            } else {
+                format!(
+                    "; Yᵢ = {}·Xᵢ",
+                    method_precise_number(result.canonical_rhs_scale)
+                )
+            }
         )));
+    }
+
+    if result.canonical_rhs_scale != 1.0 {
+        body.push_str(&paragraph(&format!(
+            "Для учебного решения правую часть численной системы и неизвестные умножили на {}: Yᵢ = {}·Xᵢ. После решения Xᵢ = Yᵢ/{}.",
+            method_precise_number(result.canonical_rhs_scale),
+            method_precise_number(result.canonical_rhs_scale),
+            method_precise_number(result.canonical_rhs_scale)), None, false));
     }
 
     body.push_str(&heading("6. Перемножение эпюр", 1));
@@ -884,6 +947,9 @@ fn append_force_method_sections(
     };
     for (row, columns) in result.terms.iter().enumerate() {
         for (col, rod_terms) in columns.iter().enumerate() {
+            if col == result.actions.len() && !result.included_force {
+                continue;
+            }
             let title = if col == result.actions.len() {
                 format!("Δ{}P = Σ вкладов", row + 1)
             } else {
@@ -938,8 +1004,168 @@ fn append_force_method_sections(
         }
     }
 
+    if result.included_thermal {
+        body.push_str(&heading("Температурные свободные члены", 2));
+        body.push_str(&paragraph("Δᵢt = Σα[(Δt/h)·ΩMᵢ + t₀·ΩNᵢ]. Для удалённого двухшарнирного стержня вместо ΩNᵢ берётся длина L: его свободное удлинение равно αt₀L. Символический коэффициент α₀ записан отдельно от численного вклада.", None, false));
+        for (index, terms) in result.thermal_terms.iter().enumerate() {
+            let rows = terms
+                .iter()
+                .map(|term| {
+                    vec![
+                        if term.removed_member {
+                            format!("{} (удалён)", term.rod_id)
+                        } else {
+                            term.rod_id.clone()
+                        },
+                        method_precise_number(term.upper_or_left),
+                        method_precise_number(term.lower_or_right),
+                        method_precise_number(term.section_height),
+                        method_precise_number(term.moment_area),
+                        method_precise_number(term.normal_area),
+                        method_precise_number(term.bending),
+                        method_precise_number(term.axial),
+                        format!(
+                            "{}{}",
+                            method_precise_number(term.contribution),
+                            if term.symbolic_alpha { "·α₀" } else { "" }
+                        ),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            body.push_str(&heading(&format!("Δ{}t", index + 1), 3));
+            body.push_str(&table(
+                &[
+                    "Стержень",
+                    "t₁",
+                    "t₂",
+                    "h",
+                    "ΩMᵢ",
+                    "ΩNᵢ / L",
+                    "Изгиб",
+                    "Ось",
+                    "Вклад",
+                ],
+                &rows,
+            ));
+            body.push_str(&calculation_paragraph(&format!(
+                "Δ{}t = {} + {}·α₀.",
+                index + 1,
+                method_precise_number(result.raw_thermal_terms[index]),
+                method_precise_number(result.raw_symbolic_thermal_terms[index])
+            )));
+            if result.educational_rounding {
+                for term in terms {
+                    let scale = result.flexibility_scale
+                        * if term.symbolic_alpha {
+                            result.symbolic_rhs_scale
+                        } else {
+                            result.thermal_rhs_scale
+                        };
+                    body.push_str(&calculation_paragraph(&format!(
+                        "{}: после умножения вклада на {} и округления получено {:.2}{}.",
+                        term.rod_id,
+                        method_precise_number(scale),
+                        (term.contribution * scale * 100.0).round() / 100.0,
+                        if term.symbolic_alpha { "·α₀" } else { "" }
+                    )));
+                }
+                body.push_str(&calculation_paragraph(&format!(
+                    "Сумма учебных записей отдельных температурных систем: {:.2} + {:.2}·α₀.",
+                    result.recorded_thermal_terms[index],
+                    result.recorded_symbolic_thermal_terms[index]
+                )));
+            }
+        }
+    }
+    if result.included_kinematic {
+        body.push_str(&heading("Свободные члены от смещений опор", 2));
+        body.push_str(&paragraph("Δᵢc = −ΣR̄ᵢₖcₖ. Для освобождённой связи обобщённая реакция восстановлена из заменяющего единичного действия.", None, false));
+        for (index, terms) in result.kinematic_terms.iter().enumerate() {
+            let rows = terms
+                .iter()
+                .map(|term| {
+                    vec![
+                        term.node_id.clone(),
+                        term.direction.symbol().into(),
+                        method_precise_number(term.displacement),
+                        method_precise_number(term.unit_reaction),
+                        method_precise_number(term.contribution),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            body.push_str(&heading(&format!("Δ{}c", index + 1), 3));
+            body.push_str(&table(
+                &["Опора", "Направление", "cₖ", "R̄ᵢₖ", "−R̄ᵢₖcₖ"],
+                &rows,
+            ));
+            body.push_str(&calculation_paragraph(&format!(
+                "Δ{}c = {}.",
+                index + 1,
+                method_precise_number(result.raw_kinematic_terms[index])
+            )));
+            if result.educational_rounding {
+                let scale = result.flexibility_scale * result.kinematic_rhs_scale;
+                for term in terms {
+                    body.push_str(&calculation_paragraph(&format!(
+                        "{} ({}): после умножения вклада на {} и округления получено {:.2}.",
+                        term.node_id,
+                        term.direction.symbol(),
+                        method_precise_number(scale),
+                        (term.contribution * scale * 100.0).round() / 100.0
+                    )));
+                }
+                body.push_str(&calculation_paragraph(&format!(
+                    "Сумма учебных записей отдельной кинематической системы: {:.2}.",
+                    result.recorded_kinematic_terms[index]
+                )));
+            }
+        }
+    }
+
     body.push_str(&heading("7. Решение канонической системы", 1));
-    body.push_str(&method_gaussian_details(result)?);
+    if result
+        .equations
+        .iter()
+        .any(|equation| equation.free_term.abs() > 1e-14)
+    {
+        body.push_str(&method_gaussian_details(result)?);
+    } else {
+        body.push_str(&paragraph("Численная свободная часть равна нулю; соответствующие неизвестные равны нулю. Ниже решаются выбранные символические части.", None, false));
+    }
+    let mut additional_systems: Vec<(&str, &Vec<f64>, &Vec<f64>, f64)> = Vec::new();
+    if result.symbolic_ei {
+        additional_systems.push((
+            "Температурный коэффициент при общей жёсткости",
+            &result.recorded_thermal_terms,
+            &result.thermal_redundants,
+            result.thermal_rhs_scale,
+        ));
+        additional_systems.push((
+            "Кинематический коэффициент при общей жёсткости",
+            &result.recorded_kinematic_terms,
+            &result.kinematic_redundants,
+            result.kinematic_rhs_scale,
+        ));
+    }
+    additional_systems.push((
+        "Температурный коэффициент при символическом α₀",
+        &result.recorded_symbolic_thermal_terms,
+        &result.symbolic_redundants,
+        result.symbolic_rhs_scale,
+    ));
+    for (title, free, solved, scale) in additional_systems {
+        if solved.iter().all(|value| value.abs() <= 1e-14) {
+            continue;
+        }
+        body.push_str(&heading(title, 2));
+        let mut channel = result.clone();
+        channel.canonical_rhs_scale = scale;
+        channel.redundants = solved.clone();
+        for (equation, value) in channel.equations.iter_mut().zip(free) {
+            equation.free_term = *value;
+        }
+        body.push_str(&method_gaussian_details(&channel)?);
+    }
 
     body.push_str(&heading("8. Неизвестные и итоговые усилия", 1));
     let unknown_rows = result
@@ -951,7 +1177,28 @@ fn append_force_method_sections(
             vec![
                 format!("X{}", index + 1),
                 action.label.clone(),
-                method_number(*value, result.educational_rounding),
+                format!(
+                    "{}{}{}",
+                    method_precise_number(*value),
+                    if result.stiffness_redundants[index].abs() > 1e-14 {
+                        format!(
+                            " + ({})·{}",
+                            method_precise_number(result.stiffness_redundants[index]),
+                            result.symbolic_ei_base
+                        )
+                    } else {
+                        String::new()
+                    },
+                    if result.symbolic_redundants[index].abs() > 1e-14 {
+                        format!(
+                            " + ({})·α₀{}",
+                            method_precise_number(result.symbolic_redundants[index]),
+                            result.symbolic_ei_base
+                        )
+                    } else {
+                        String::new()
+                    }
+                ),
             ]
         })
         .collect::<Vec<_>>();
@@ -960,7 +1207,7 @@ fn append_force_method_sections(
         &unknown_rows,
     ));
     body.push_str(&paragraph(
-        "Итоговые усилия получены наложением грузовой системы P и единичных систем с найденными Xᵢ.",
+        "Итоговые усилия получены наложением грузовой системы P и единичных систем с найденными Xᵢ. Символические части показаны отдельными эпюрами коэффициентов; физический результат равен сумме подписанных частей.",
         None,
         false,
     ));
@@ -982,33 +1229,78 @@ fn append_force_method_sections(
             method_diagram_override(diagrams, 2, 0, quantity),
         )?;
     }
+    if let Some(case) = &result.stiffness_case {
+        for quantity in [FemQuantity::Moment, FemQuantity::Normal, FemQuantity::Shear] {
+            append_method_diagram(
+                body,
+                images,
+                &result.primary_model,
+                case,
+                quantity,
+                &format!("Коэффициент итоговой эпюры при {}", result.symbolic_ei_base),
+                method_diagram_override(diagrams, 5, 0, quantity),
+            )?;
+        }
+    }
+    if let Some(case) = &result.symbolic_case {
+        for quantity in [FemQuantity::Moment, FemQuantity::Normal, FemQuantity::Shear] {
+            append_method_diagram(
+                body,
+                images,
+                &result.primary_model,
+                case,
+                quantity,
+                &format!(
+                    "Коэффициент итоговой эпюры при α₀{}",
+                    result.symbolic_ei_base
+                ),
+                method_diagram_override(diagrams, 6, 0, quantity),
+            )?;
+        }
+    }
 
     body.push_str(&heading("9. Проверки", 1));
-    body.push_str(&table(
-        &["Проверка", "Невязка"],
-        &[
-            vec![
-                "Взаимность δᵢⱼ = δⱼᵢ".into(),
-                method_precise_number(result.checks.reciprocity_error),
-            ],
-            vec![
-                "Совместность деформаций (максимум)".into(),
-                method_precise_number(result.checks.compatibility_error),
-            ],
-            vec![
-                "ΣFₓ".into(),
-                method_precise_number(result.checks.force_balance_x),
-            ],
-            vec![
-                "ΣFᵧ".into(),
-                method_precise_number(result.checks.force_balance_y),
-            ],
-            vec![
-                "ΣM₀".into(),
-                method_precise_number(result.checks.moment_balance),
-            ],
+    let mut check_rows = vec![
+        vec![
+            "Взаимность δᵢⱼ = δⱼᵢ".into(),
+            method_precise_number(result.checks.reciprocity_error),
         ],
-    ));
+        vec![
+            "Совместность деформаций (максимум)".into(),
+            method_precise_number(result.checks.compatibility_error),
+        ],
+        vec![
+            "ΣFₓ численной части".into(),
+            method_precise_number(result.checks.force_balance_x),
+        ],
+        vec![
+            "ΣFᵧ численной части".into(),
+            method_precise_number(result.checks.force_balance_y),
+        ],
+        vec![
+            "ΣM₀ численной части".into(),
+            method_precise_number(result.checks.moment_balance),
+        ],
+    ];
+    for (label, balance) in [
+        (
+            format!("коэффициента при {}", result.symbolic_ei_base),
+            result.checks.stiffness_balance,
+        ),
+        (
+            format!("коэффициента при α₀{}", result.symbolic_ei_base),
+            result.checks.symbolic_balance,
+        ),
+    ] {
+        if let Some([fx, fy, mz]) = balance {
+            check_rows.extend([
+                vec![format!("ΣFₓ {label}"), method_precise_number(fx)],
+                vec![format!("ΣFᵧ {label}"), method_precise_number(fy)],
+                vec![format!("ΣM₀ {label}"), method_precise_number(mz)],
+            ]);
+        }
+    }
+    body.push_str(&table(&["Проверка", "Невязка"], &check_rows));
     if let Some(symmetry) = &result.symmetry {
         body.push_str(&paragraph(
             &format!(
@@ -1068,7 +1360,11 @@ fn method_gaussian_details(result: &ForceMethodResult) -> Result<String, String>
     }
     let mut text = String::new();
     text.push_str(&paragraph(
-        "Расширенная матрица составлена из коэффициентов предыдущего раздела: A·X = −Δ. При учебном режиме каждый записываемый шаг округляется до двух знаков.",
+        if result.canonical_rhs_scale == 1.0 {
+            "Расширенная матрица составлена из коэффициентов предыдущего раздела: A·X = −Δ. При учебном режиме каждый записываемый шаг округляется до двух знаков."
+        } else {
+            "Правая часть масштабирована до учебного округления: Yᵢ = s·Xᵢ, A·Y = −sΔ. После решения каждое Yᵢ делится на s."
+        },
         None,
         false,
     ));
@@ -1196,10 +1492,15 @@ fn method_gaussian_details(result: &ForceMethodResult) -> Result<String, String>
                 raw_rhs
             };
             text.push_str(&calculation_paragraph(&format!(
-                "Обратный ход, строка {}: {} − ({})·X{} = {} − ({}) = {}.",
+                "Обратный ход, строка {}: {} − ({})·{}{} = {} − ({}) = {}.",
                 row + 1,
                 method_number(old_rhs, educational),
                 method_number(a[row][col], educational),
+                if result.canonical_rhs_scale == 1.0 {
+                    "X"
+                } else {
+                    "Y"
+                },
                 col + 1,
                 method_number(old_rhs, educational),
                 method_number(product, educational),
@@ -1213,7 +1514,12 @@ fn method_gaussian_details(result: &ForceMethodResult) -> Result<String, String>
             raw_value
         };
         text.push_str(&calculation_paragraph(&format!(
-            "X{} = {} / {} = {}.",
+            "{}{} = {} / {} = {}.",
+            if result.canonical_rhs_scale == 1.0 {
+                "X"
+            } else {
+                "Y"
+            },
             row + 1,
             method_number(rhs, educational),
             method_number(a[row][row], educational),
@@ -1223,9 +1529,22 @@ fn method_gaussian_details(result: &ForceMethodResult) -> Result<String, String>
     if values
         .iter()
         .zip(&result.redundants)
-        .any(|(shown, solved)| (*shown - solved).abs() > 1e-7 * solved.abs().max(1.0))
+        .any(|(shown, solved)| {
+            (*shown / result.canonical_rhs_scale - solved).abs() > 1e-7 * solved.abs().max(1.0)
+        })
     {
         return Err("шаги решения в отчёте расходятся с расчётом метода сил".into());
+    }
+    if result.canonical_rhs_scale != 1.0 {
+        for (index, value) in values.iter().enumerate() {
+            text.push_str(&calculation_paragraph(&format!(
+                "X{} = Y{}/{} = {}.",
+                index + 1,
+                index + 1,
+                method_precise_number(result.canonical_rhs_scale),
+                method_precise_number(value / result.canonical_rhs_scale)
+            )));
+        }
     }
     Ok(text)
 }
@@ -3059,7 +3378,7 @@ pub fn build_word_report_with_rounding(
     let results = calculate_displacement_components_with_rounding(model, rigidity, decimals)?;
     let thermal =
         calculate_thermal_displacement_components_with_rounding(model, expansion, decimals)?;
-    let kinematic = calculate_kinematic_displacement_components_with_rounding(model, decimals)?;
+    let kinematic = calculate_kinematic_displacement_components_with_rounding(model, Some(5))?;
     let scheme_png = render_scheme_png(model)?;
     let mut document_xml = build_document_xml(
         model,
@@ -3074,7 +3393,7 @@ pub fn build_word_report_with_rounding(
         None,
     )?;
     if let Some(decimals) = decimals {
-        let note = paragraph(&format!("Учебный режим: расчётные ординаты и вклады округлены до {decimals} знаков после запятой. Исходные свойства и коэффициенты сохранены с полной точностью."), None, false);
+        let note = paragraph(&format!("Учебный режим: силовые и температурные вклады округлены до {decimals} знаков после запятой; кинематические вклады — до пяти. Исходные свойства и коэффициенты сохранены с полной точностью."), None, false);
         document_xml = document_xml.replacen("<w:body>", &format!("<w:body>{note}"), 1);
     }
 
@@ -3159,7 +3478,7 @@ pub fn build_unified_word_report_with_force_method_and_diagrams(
         decimals,
     )?;
     let kinematic =
-        calculate_kinematic_displacement_components_with_rounding(&displacement_model, decimals)?;
+        calculate_kinematic_displacement_components_with_rounding(&displacement_model, Some(5))?;
     let mut images = vec![(
         "frame.png".to_string(),
         render_unified_scheme_png(&displacement_model, input, &fem.actual)?,
@@ -3197,7 +3516,7 @@ pub fn build_unified_word_report_with_force_method_and_diagrams(
         Some(&fem_body),
     )?;
     if let Some(decimals) = decimals {
-        let note = paragraph(&format!("Учебный режим: расчётные ординаты и вклады округлены до {decimals} знаков после запятой. Исходные свойства и коэффициенты сохранены с полной точностью."), None, false);
+        let note = paragraph(&format!("Учебный режим: силовые и температурные вклады округлены до {decimals} знаков после запятой; кинематические вклады — до пяти. Исходные свойства и коэффициенты сохранены с полной точностью."), None, false);
         document_xml = document_xml.replacen("<w:body>", &format!("<w:body>{note}"), 1);
     }
     let mut relationships = String::from(
@@ -3924,7 +4243,7 @@ fn append_kinematic_component(
                 },
                 format_number(item.displacement),
                 format_number(item.unit_reaction),
-                format_number(item.value),
+                format!("{:.5}", item.value),
             ]
         })
         .collect::<Vec<_>>();
@@ -3940,28 +4259,28 @@ fn append_kinematic_component(
     ));
     for item in &result.contributions {
         body.push_str(&calculation_paragraph(&format!(
-            "{} {}: −({})·({}) = {}",
+            "{} {}: −({})·({}) = {:.5}",
             item.node_id,
             item.direction.symbol(),
             format_number(item.unit_reaction),
             format_number(item.displacement),
-            format_number(item.value)
+            item.value
         )));
     }
     let sum = result
         .contributions
         .iter()
-        .map(|item| format_number(item.value))
+        .map(|item| format!("{:.5}", item.value))
         .collect::<Vec<_>>()
         .join(" + ");
     let sum = if sum.is_empty() { "0" } else { &sum };
     body.push_str(&calculation_paragraph(&format!(
-        "{symbol} = {sum} = {}",
-        format_number(result.total)
+        "{symbol} = {sum} = {:.5}",
+        result.total
     )));
     body.push_str(&result_paragraph(&format!(
-        "{symbol} = {}",
-        format_number(result.total)
+        "{symbol} = {:.5}",
+        result.total
     )));
 }
 
@@ -4857,7 +5176,10 @@ mod tests {
         ] {
             assert!(xml.contains(expected), "{expected} отсутствует в отчёте");
         }
-        let reaction_section = xml.split("Итоговые реакции опор").nth(1).unwrap();
+        let reaction_section = xml
+            .split("Итоговые реакции численного вклада")
+            .nth(1)
+            .unwrap();
         let reaction_table = &reaction_section[..reaction_section.find("</w:tbl>").unwrap()];
         let expected_reaction = format!(
             "<w:t xml:space=\"preserve\">{}</w:t>",
@@ -5160,7 +5482,7 @@ mod tests {
             .unwrap()
             .read_to_string(&mut xml)
             .unwrap();
-        assert!(xml.contains("нулевое изменение расстояния"));
+        assert!(xml.contains("Механический вклад L/EA не вводится"));
         assert!(xml.contains("Стержень R5"));
         assert!(xml.contains("Единичные силы для X1"));
     }

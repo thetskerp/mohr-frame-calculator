@@ -25,7 +25,6 @@ use crate::{
         save_force_method_word_report_for_path, save_project_to_path, save_word_report_for_path,
         ProjectData,
     },
-    round_for_calculation,
     view_state::CanvasViewState,
     Diagram, DiagramKind, EffectsSelection, FiberSide, IntegrationMethod, LocalAxisMode, Node,
     Ordinate, Point, PropertyPreset, PropertyValue, Rigidity, Rod, StiffnessPreset,
@@ -70,6 +69,7 @@ pub mod ffi {
 
     #[derive(Clone)]
     struct GeometryNodeDto {
+        source_index: i32,
         id: String,
         x: f64,
         y: f64,
@@ -82,6 +82,7 @@ pub mod ffi {
 
     #[derive(Clone)]
     struct GeometryRodDto {
+        source_index: i32,
         id: String,
         start: u32,
         end: u32,
@@ -217,6 +218,14 @@ pub mod ffi {
         educational_rounding: bool,
         check_symmetry: bool,
         include_axial: bool,
+        include_force: bool,
+        include_thermal: bool,
+        include_kinematic: bool,
+    }
+
+    struct ForceMethodComponentDto {
+        stage: u8,
+        label: String,
     }
 
     struct ForceReportDiagramDto {
@@ -327,6 +336,9 @@ pub mod ffi {
             educational_rounding: bool,
             check_symmetry: bool,
             include_axial: bool,
+            include_force: bool,
+            include_thermal: bool,
+            include_kinematic: bool,
         ) -> Result<()>;
         fn document_set_force_method_request(
             document: &mut Document,
@@ -337,6 +349,9 @@ pub mod ffi {
             educational_rounding: bool,
             check_symmetry: bool,
             include_axial: bool,
+            include_force: bool,
+            include_thermal: bool,
+            include_kinematic: bool,
         ) -> Result<()>;
         fn document_force_method_saved_supports(document: &Document)
             -> Vec<ForceSupportReleaseDto>;
@@ -345,11 +360,17 @@ pub mod ffi {
         fn document_force_method_saved_section_cuts(document: &Document)
             -> Vec<ForceSectionCutDto>;
         fn document_force_method_saved_options(document: &Document) -> ForceMethodOptionsDto;
+        fn document_force_method_components(document: &Document) -> Vec<ForceMethodComponentDto>;
         fn document_force_method_nodes(document: &Document, unit_case: i32) -> Vec<NodeDto>;
         fn document_force_method_rods(document: &Document) -> Vec<RodDto>;
         fn document_force_method_point_loads(document: &Document) -> Vec<PointLoadDto>;
         fn document_force_method_units(document: &Document) -> Vec<String>;
         fn document_force_method_redundants(document: &Document) -> Vec<f64>;
+        fn document_force_method_redundant_component(
+            document: &Document,
+            stage: u8,
+            index: u32,
+        ) -> f64;
         fn document_force_method_curve(
             document: &Document,
             stage: u8,
@@ -1328,6 +1349,9 @@ fn force_method_request_from_dtos(
     educational_rounding: bool,
     check_symmetry: bool,
     include_axial: bool,
+    include_force: bool,
+    include_thermal: bool,
+    include_kinematic: bool,
 ) -> Result<ForceMethodRequest, String> {
     let support_releases = supports
         .into_iter()
@@ -1412,6 +1436,9 @@ fn force_method_request_from_dtos(
         educational_rounding,
         check_symmetry,
         include_axial,
+        include_force,
+        include_thermal,
+        include_kinematic,
     };
     Ok(request)
 }
@@ -1425,6 +1452,9 @@ fn document_set_force_method_request(
     educational_rounding: bool,
     check_symmetry: bool,
     include_axial: bool,
+    include_force: bool,
+    include_thermal: bool,
+    include_kinematic: bool,
 ) -> Result<(), String> {
     let request = force_method_request_from_dtos(
         document,
@@ -1435,6 +1465,9 @@ fn document_set_force_method_request(
         educational_rounding,
         check_symmetry,
         include_axial,
+        include_force,
+        include_thermal,
+        include_kinematic,
     )?;
     if document.data.force_method_request.as_ref() != Some(&request) {
         document.force_method_result = None;
@@ -1452,6 +1485,9 @@ fn document_solve_force_method(
     educational_rounding: bool,
     check_symmetry: bool,
     include_axial: bool,
+    include_force: bool,
+    include_thermal: bool,
+    include_kinematic: bool,
 ) -> Result<(), String> {
     document_set_force_method_request(
         document,
@@ -1462,6 +1498,9 @@ fn document_solve_force_method(
         educational_rounding,
         check_symmetry,
         include_axial,
+        include_force,
+        include_thermal,
+        include_kinematic,
     )?;
     document.data.fem.reconcile(&document.data.model);
     let request = document
@@ -1469,10 +1508,11 @@ fn document_solve_force_method(
         .force_method_request
         .as_ref()
         .ok_or("не выбрана основная система")?;
-    document.force_method_result = Some(force_method::calculate(
+    document.force_method_result = Some(force_method::calculate_with_expansion(
         &document.data.model,
         &document.data.fem,
         request,
+        document.data.thermal_expansion,
     )?);
     Ok(())
 }
@@ -1594,7 +1634,39 @@ fn document_force_method_saved_options(document: &Document) -> ffi::ForceMethodO
         educational_rounding: request.is_some_and(|request| request.educational_rounding),
         check_symmetry: request.is_some_and(|request| request.check_symmetry),
         include_axial: request.is_some_and(|request| request.include_axial),
+        include_force: request.is_none_or(|request| request.include_force),
+        include_thermal: request.is_some_and(|request| request.include_thermal),
+        include_kinematic: request.is_some_and(|request| request.include_kinematic),
     }
+}
+
+fn document_force_method_components(document: &Document) -> Vec<ffi::ForceMethodComponentDto> {
+    let mut components = vec![ffi::ForceMethodComponentDto {
+        stage: 2,
+        label: "Численный вклад".into(),
+    }];
+    if let Some(result) = &document.force_method_result {
+        if result.stiffness_case.is_some() {
+            components.push(ffi::ForceMethodComponentDto {
+                stage: 5,
+                label: format!(
+                    "Коэффициент при {}: температура и смещения опор",
+                    result.symbolic_ei_base
+                ),
+            });
+        }
+        if result.symbolic_case.is_some() {
+            components.push(ffi::ForceMethodComponentDto {
+                stage: 6,
+                label: if result.symbolic_ei {
+                    format!("Коэффициент при α₀{}", result.symbolic_ei_base)
+                } else {
+                    "Коэффициент при α₀".into()
+                },
+            });
+        }
+    }
+    components
 }
 
 fn document_force_method_nodes(document: &Document, unit_case: i32) -> Vec<ffi::NodeDto> {
@@ -1612,6 +1684,17 @@ fn document_force_method_nodes(document: &Document, unit_case: i32) -> Vec<ffi::
             if unit_case >= 0 {
                 load = [0.0; 3];
                 if let Some(action) = result.actions.get(unit_case as usize) {
+                    for applied in &action.applied {
+                        if applied.node == index {
+                            load[0] += applied.fx;
+                            load[1] += applied.fy;
+                            load[2] += applied.mz;
+                        }
+                    }
+                }
+            } else if unit_case == -3 {
+                load = [0.0; 3];
+                for action in &result.actions {
                     for applied in &action.applied {
                         if applied.node == index {
                             load[0] += applied.fx;
@@ -1723,6 +1806,20 @@ fn document_force_method_redundants(document: &Document) -> Vec<f64> {
         .map_or_else(Vec::new, |result| result.redundants.clone())
 }
 
+fn document_force_method_redundant_component(document: &Document, stage: u8, index: u32) -> f64 {
+    let Some(result) = &document.force_method_result else {
+        return 0.0;
+    };
+    match stage {
+        3 => result.redundants.get(index as usize),
+        8 => result.stiffness_redundants.get(index as usize),
+        9 => result.symbolic_redundants.get(index as usize),
+        _ => None,
+    }
+    .copied()
+    .unwrap_or(0.0)
+}
+
 fn force_method_case(
     result: &ForceMethodResult,
     stage: u8,
@@ -1732,6 +1829,8 @@ fn force_method_case(
         0 => Some(&result.primary_actual),
         1 => result.unit_cases.get(unit_case as usize),
         2 => Some(&result.final_case),
+        5 => result.stiffness_case.as_ref(),
+        6 => result.symbolic_case.as_ref(),
         _ => None,
     }
 }
@@ -1744,10 +1843,20 @@ fn force_method_display_case(
     use std::borrow::Cow;
     let index = unit_case as usize;
     match stage {
-        0..=2 => force_method_case(result, stage, unit_case).map(|case| (Cow::Borrowed(case), 1.0)),
+        0..=2 | 5 | 6 => {
+            force_method_case(result, stage, unit_case).map(|case| (Cow::Borrowed(case), 1.0))
+        }
         3 => Some((
             Cow::Borrowed(result.unit_cases.get(index)?),
             *result.redundants.get(index)?,
+        )),
+        8 => Some((
+            Cow::Borrowed(result.unit_cases.get(index)?),
+            *result.stiffness_redundants.get(index)?,
+        )),
+        9 => Some((
+            Cow::Borrowed(result.unit_cases.get(index)?),
+            *result.symbolic_redundants.get(index)?,
         )),
         4 if index == 0 => Some((Cow::Borrowed(&result.primary_actual), 1.0)),
         4 if index == result.unit_cases.len() => Some((Cow::Borrowed(&result.final_case), 1.0)),
@@ -1762,6 +1871,48 @@ fn force_method_display_case(
             ),
             1.0,
         )),
+        7 => Some((
+            Cow::Owned(
+                force_method::combine_cases(
+                    result.unit_cases.first()?,
+                    &result.unit_cases[1..],
+                    &vec![1.0; result.unit_cases.len() - 1],
+                )
+                .ok()?,
+            ),
+            1.0,
+        )),
+        10 | 11 if index <= result.unit_cases.len() => {
+            let mut zero = result.primary_actual.clone();
+            for member in &mut zero.members {
+                member.end_forces = [0.0; 6];
+                member.qx_local = 0.0;
+                member.qy_local = 0.0;
+                member.point_loads_local.clear();
+            }
+            for reaction in &mut zero.reactions {
+                *reaction = [0.0; 3];
+            }
+            for displacement in &mut zero.displacements {
+                *displacement = [0.0; 3];
+            }
+            let values = if stage == 10 {
+                &result.stiffness_redundants
+            } else {
+                &result.symbolic_redundants
+            };
+            Some((
+                Cow::Owned(
+                    force_method::combine_cases(
+                        &zero,
+                        &result.unit_cases[..index],
+                        &values[..index],
+                    )
+                    .ok()?,
+                ),
+                1.0,
+            ))
+        }
         _ => None,
     }
 }
@@ -1782,7 +1933,7 @@ fn document_force_method_curve(
         .members
         .iter()
         .enumerate()
-        .filter(|(index, _)| stage >= 2 || !result.cut_members.contains(index))
+        .filter(|(index, _)| (stage >= 2 && stage != 7) || !result.cut_members.contains(index))
         .flat_map(|(index, member)| {
             let reversed = result
                 .primary_model
@@ -1810,7 +1961,7 @@ fn document_force_method_curve(
                     x
                 };
                 let section = member.at(sample_x);
-                let (rod_index, diagram_t) = if stage >= 2 {
+                let (rod_index, diagram_t) = if stage >= 2 && stage != 7 {
                     result
                         .section_cuts
                         .iter()
@@ -1921,7 +2072,7 @@ fn document_force_method_reactions(
     let Some(result) = &document.force_method_result else {
         return Vec::new();
     };
-    let Some(case) = force_method_case(result, stage, unit_case) else {
+    let Some((case, multiplier)) = force_method_display_case(result, stage, unit_case) else {
         return Vec::new();
     };
     case.reactions
@@ -1929,9 +2080,9 @@ fn document_force_method_reactions(
         .enumerate()
         .map(|(index, [x, y, mz])| ffi::ReactionDto {
             node_index: index as u32,
-            x: *x,
-            y: *y,
-            mz: *mz,
+            x: *x * multiplier,
+            y: *y * multiplier,
+            mz: *mz * multiplier,
         })
         .collect()
 }
@@ -1942,12 +2093,81 @@ fn document_force_method_details(document: &Document, section: u8) -> String {
     };
     let fmt = |value: f64| {
         if result.educational_rounding {
-            format!("{value:.2}")
+            if value.abs() < 0.005 {
+                "0.00".to_string()
+            } else {
+                format!("{value:.2}")
+            }
+        } else if value != 0.0 && value.abs() < 5.0e-13 {
+            format!("{value:.2e}")
         } else {
             crate::format_number(value)
         }
     };
     match section {
+        6 => {
+            let subscript = |value: usize| {
+                const DIGITS: [&str; 10] = ["₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉"];
+                value.to_string().chars()
+                    .map(|digit| DIGITS[digit.to_digit(10).unwrap() as usize])
+                    .collect::<String>()
+            };
+            let mut rows = Vec::with_capacity(result.equations.len());
+            for (index, equation) in result.equations.iter().enumerate() {
+                let brace = if result.equations.len() == 1 {
+                    "{"
+                } else if index == 0 {
+                    "⎧"
+                } else if index + 1 == result.equations.len() {
+                    "⎩"
+                } else {
+                    "⎪"
+                };
+                let variable = if result.canonical_rhs_scale == 1.0 {
+                    "X"
+                } else {
+                    "Y"
+                };
+                let values = equation.coefficients.iter().copied()
+                    .map(Some)
+                    .chain(std::iter::once(None));
+                let mut terms = String::new();
+                for (column, coefficient) in values.enumerate() {
+                    let value = coefficient.unwrap_or(equation.free_term);
+                    if column > 0 {
+                        terms.push_str(if value < 0.0 { " − " } else { " + " });
+                    } else if value < 0.0 {
+                        terms.push('−');
+                    }
+                    terms.push_str(&fmt(value.abs()));
+                    if coefficient.is_some() {
+                        terms.push_str(&format!("·{variable}{}", subscript(column + 1)));
+                    }
+                }
+                let mut append_term = |value: f64, symbol: &str| {
+                    if value != 0.0 {
+                        terms.push_str(if value < 0.0 { " − " } else { " + " });
+                        terms.push_str(&format!("{}·{symbol}", fmt(value.abs())));
+                    }
+                };
+                if result.symbolic_ei {
+                    append_term(result.raw_thermal_terms[index]
+                        + result.raw_kinematic_terms[index], &result.symbolic_ei_base);
+                    append_term(result.raw_symbolic_thermal_terms[index],
+                        &format!("α₀{}", result.symbolic_ei_base));
+                } else {
+                    append_term(result.raw_symbolic_thermal_terms[index], "α₀");
+                }
+                rows.push(format!("{brace}  {terms} = 0"));
+            }
+            let mut text = String::from("Численная система уравнений:");
+            if result.canonical_rhs_scale != 1.0 {
+                text.push_str(&format!(" Yj = {}·Xj", fmt(result.canonical_rhs_scale)));
+            }
+            text.push('\n');
+            text.push_str(&rows.join("\n"));
+            text
+        }
         1 => {
             let mut text = String::from("EI, принятые в методе сил:\n");
             for (index, rod) in document.data.model.rods.iter().enumerate() {
@@ -1980,12 +2200,30 @@ fn document_force_method_details(document: &Document, section: u8) -> String {
             }
             text.push('\n');
             for (index, equation) in result.equations.iter().enumerate() {
-                text.push_str(&format!("Уравнение {}: ", index + 1));
-                for (column, value) in equation.coefficients.iter().enumerate() {
-                    text.push_str(&format!("({})·X{} + ", fmt(*value), column + 1));
+                text.push_str(&format!("Уравнение {}: Σδ{}j·Xj + Δ{}P + Δ{}t + Δ{}c = 0\n",
+                    index + 1, index + 1, index + 1, index + 1, index + 1));
+                text.push_str(&format!("  Δ{}P = {}, Δ{}t = {}, Δ{}c = {}",
+                    index + 1, fmt(result.raw_force_terms[index]),
+                    index + 1, fmt(result.raw_thermal_terms[index]),
+                    index + 1, fmt(result.raw_kinematic_terms[index])));
+                if result.raw_symbolic_thermal_terms[index] != 0.0 {
+                    text.push_str(&format!(", Δ{}t,α = {}·α₀",
+                        index + 1, fmt(result.raw_symbolic_thermal_terms[index])));
                 }
-                text.push_str(&format!("({}) = 0; X{} = {}\n", fmt(equation.free_term),
-                    index + 1, fmt(equation.result)));
+                text.push('\n');
+                text.push_str(&format!("  X{} = {}", index + 1,
+                    fmt(equation.result)));
+                if result.stiffness_redundants[index] != 0.0 {
+                    text.push_str(&format!(" + ({})·{}",
+                        fmt(result.stiffness_redundants[index]),
+                        result.symbolic_ei_base));
+                }
+                if result.symbolic_redundants[index] != 0.0 {
+                    text.push_str(&format!(" + ({})·α₀{}",
+                        fmt(result.symbolic_redundants[index]),
+                        result.symbolic_ei_base));
+                }
+                text.push('\n');
             }
             text
         }
@@ -2028,6 +2266,7 @@ fn document_force_method_details(document: &Document, section: u8) -> String {
             };
             for (row, entries) in result.terms.iter().enumerate() {
                 for (column, terms) in entries.iter().enumerate() {
+                    if column == result.actions.len() && !result.included_force { continue; }
                     text.push_str(&format!("{}:\n", if column == result.actions.len() {
                         format!("Δ{}P", row + 1)
                     } else { format!("δ{}{}", row + 1, column + 1) }));
@@ -2056,11 +2295,92 @@ fn document_force_method_details(document: &Document, section: u8) -> String {
             }
             text
         }
+        4 => {
+            if !result.included_thermal { return "Температурное воздействие не выбрано".into(); }
+            let mut text = String::from("Температурные свободные члены: Δᵢt = Σα[(Δt/h)·ΩMᵢ + t₀·ΩNᵢ]. Для удалённого двухшарнирного стержня вместо ΩNᵢ берётся его длина L: Δt = αt₀L.\n");
+            for (index, row) in result.thermal_terms.iter().enumerate() {
+                text.push_str(&format!("\nΔ{}t:\n", index + 1));
+                for term in row {
+                    if term.removed_member {
+                        text.push_str(&format!("{}: удалённый двухшарнирный стержень, свободное удлинение αt₀L.\n", term.rod_id));
+                    }
+                    text.push_str(&format!(
+                        "{}: t₁={}, t₂={}, h={}; ΩM={}, ΩN={}; изгиб={}, ось={}; вклад={}{}\n",
+                        term.rod_id, fmt(term.upper_or_left),
+                        fmt(term.lower_or_right), fmt(term.section_height),
+                        fmt(term.moment_area), fmt(term.normal_area),
+                        fmt(term.bending), fmt(term.axial),
+                        fmt(term.contribution),
+                        if term.symbolic_alpha { "·α₀" } else { "" }));
+                    if result.educational_rounding {
+                        let scale = result.flexibility_scale * if term.symbolic_alpha {
+                            result.symbolic_rhs_scale
+                        } else { result.thermal_rhs_scale };
+                        text.push_str(&format!("  Учебная запись вклада после умножения на {}: {}{}\n",
+                            fmt(scale),
+                            fmt((term.contribution * scale * 100.0).round() / 100.0),
+                            if term.symbolic_alpha { "·α₀" } else { "" }));
+                    }
+                }
+                text.push_str(&format!("Сумма: {} + {}·α₀\n",
+                    fmt(result.raw_thermal_terms[index]),
+                    fmt(result.raw_symbolic_thermal_terms[index])));
+                if result.educational_rounding {
+                    text.push_str(&format!("Суммы учебных записей отдельных температурных систем: {} + {}·α₀\n",
+                        fmt(result.recorded_thermal_terms[index]),
+                        fmt(result.recorded_symbolic_thermal_terms[index])));
+                }
+            }
+            if result.educational_rounding && result.thermal_rhs_scale != 1.0 {
+                text.push_str(&format!("\nПри решении численный температурный свободный член и соответствующее неизвестное масштабированы в {} раз до округления.\n",
+                    fmt(result.thermal_rhs_scale)));
+            }
+            text
+        }
+        5 => {
+            if !result.included_kinematic { return "Кинематическое воздействие не выбрано".into(); }
+            let mut text = String::from("Кинематические свободные члены: Δᵢc = −ΣR̄ᵢₖcₖ. Реакции снятых связей восстановлены по заменяющим единичным действиям.\n");
+            for (index, row) in result.kinematic_terms.iter().enumerate() {
+                text.push_str(&format!("\nΔ{}c:\n", index + 1));
+                for term in row {
+                    text.push_str(&format!("{} ({}): c={}, R̄={}, вклад={}\n",
+                        term.node_id, term.direction.symbol(),
+                        fmt(term.displacement),
+                        fmt(term.unit_reaction),
+                        fmt(term.contribution)));
+                    if result.educational_rounding {
+                        let scale = result.flexibility_scale * result.kinematic_rhs_scale;
+                        text.push_str(&format!("  Учебная запись вклада после умножения на {}: {}\n",
+                            fmt(scale),
+                            fmt((term.contribution * scale * 100.0).round() / 100.0)));
+                    }
+                }
+                text.push_str(&format!("Сумма: {}\n",
+                    fmt(result.raw_kinematic_terms[index])));
+                if result.educational_rounding {
+                    text.push_str(&format!("Сумма учебных записей отдельной кинематической системы: {}\n",
+                        fmt(result.recorded_kinematic_terms[index])));
+                }
+            }
+            if result.educational_rounding && result.kinematic_rhs_scale != 1.0 {
+                text.push_str(&format!("\nПри решении кинематический свободный член и соответствующее неизвестное масштабированы в {} раз до округления.\n",
+                    fmt(result.kinematic_rhs_scale)));
+            }
+            text
+        }
         3 => {
-            let mut text = format!("Проверка совместности: max |ΔᵢP + ΣδᵢⱼXⱼ| = {}\nПроверка взаимности: max |δᵢⱼ − δⱼᵢ| = {}\nГлобальное равновесие: ΣFx = {}, ΣFy = {}, ΣMz = {}\n",
+            let mut text = format!("Проверка совместности всех выбранных вкладов: max |ΣδᵢⱼXⱼ + Δᵢ| = {}\nПроверка взаимности: max |δᵢⱼ − δⱼᵢ| = {}\nГлобальное равновесие численной части: ΣFx = {}, ΣFy = {}, ΣMz = {}\n",
                 fmt(result.checks.compatibility_error), fmt(result.checks.reciprocity_error),
                 fmt(result.checks.force_balance_x), fmt(result.checks.force_balance_y),
                 fmt(result.checks.moment_balance));
+            if let Some([fx, fy, mz]) = result.checks.stiffness_balance {
+                text.push_str(&format!("Равновесие коэффициента при {}: ΣFx = {}, ΣFy = {}, ΣMz = {}\n",
+                    result.symbolic_ei_base, fmt(fx), fmt(fy), fmt(mz)));
+            }
+            if let Some([fx, fy, mz]) = result.checks.symbolic_balance {
+                text.push_str(&format!("Равновесие коэффициента при α₀{}: ΣFx = {}, ΣFy = {}, ΣMz = {}\n",
+                    result.symbolic_ei_base, fmt(fx), fmt(fy), fmt(mz)));
+            }
             if let Some(symmetry) = &result.symmetry { text.push_str(&format!("{}\n", symmetry.description)); }
             text
         }
@@ -2329,7 +2649,7 @@ fn document_results(document: &Document) -> Result<Vec<ffi::ResultLineDto>, Stri
         decimals,
     )?;
     let kinematic =
-        calculate_kinematic_displacement_components_with_rounding(&document.data.model, decimals)?;
+        calculate_kinematic_displacement_components_with_rounding(&document.data.model, Some(5))?;
     let mut lines = Vec::new();
     let selected_units = [
         document.data.fem.units.x,
@@ -2386,18 +2706,18 @@ fn document_results(document: &Document) -> Result<Vec<ffi::ResultLineDto>, Stri
         lines.push(ffi::ResultLineDto {
             effect: 2,
             component: component as u8,
-            value: crate::format_number(k.total),
+            value: format!("{:.5}", k.total),
             details: k
                 .contributions
                 .iter()
                 .map(|item| {
                     format!(
-                        "{} {}: −({})·({}) = {}",
+                        "{} {}: −({})·({}) = {:.5}",
                         item.node_id,
                         item.direction.symbol(),
                         crate::format_number(item.unit_reaction),
                         crate::format_number(item.displacement),
-                        crate::format_number(item.value)
+                        item.value
                     )
                 })
                 .collect::<Vec<_>>()
@@ -2707,10 +3027,30 @@ fn document_replace_geometry(
     }
     let old = &document.data.model;
     let old_fem = &document.data.fem;
-    if old.supports.iter().any(|item| item.node >= nodes.len()) {
-        return Err(
-            "удаляемая точка содержит заданное смещение опоры; сначала удалите эту связь".into(),
-        );
+    let node_sources = nodes
+        .iter()
+        .map(|node| (node.source_index >= 0).then_some(node.source_index as usize))
+        .collect::<Vec<_>>();
+    let rod_sources = rods
+        .iter()
+        .map(|rod| (rod.source_index >= 0).then_some(rod.source_index as usize))
+        .collect::<Vec<_>>();
+    for (sources, length, kind) in [
+        (&node_sources, old.nodes.len(), "точки"),
+        (&rod_sources, old.rods.len(), "стержня"),
+    ] {
+        let mut used = vec![false; length];
+        for &source in sources.iter().flatten() {
+            if source >= length || std::mem::replace(&mut used[source], true) {
+                return Err(format!("некорректный исходный индекс {kind}"));
+            }
+        }
+    }
+    let mut node_index_map = vec![None; old.nodes.len()];
+    for (new_index, source) in node_sources.iter().enumerate() {
+        if let Some(source) = source {
+            node_index_map[*source] = Some(new_index);
+        }
     }
     let mut model = old.clone();
     model.nodes = nodes
@@ -2727,10 +3067,17 @@ fn document_replace_geometry(
         .iter()
         .enumerate()
         .map(|(index, item)| -> Result<Rod, String> {
-            let mut rod = old.rods.get(index).cloned().unwrap_or_else(|| {
-                Rod::blank(String::new(), item.start as usize, item.end as usize)
-            });
-            if rod.start_node == item.end as usize && rod.end_node == item.start as usize {
+            let source = rod_sources[index];
+            let mut rod = source
+                .and_then(|source| old.rods.get(source))
+                .cloned()
+                .unwrap_or_else(|| {
+                    Rod::blank(String::new(), item.start as usize, item.end as usize)
+                });
+            if source.is_some()
+                && node_sources[item.start as usize] == Some(rod.end_node)
+                && node_sources[item.end as usize] == Some(rod.start_node)
+            {
                 reverse_rod_diagrams(&mut rod)?;
             }
             rod.id = item.id.trim().into();
@@ -2743,7 +3090,7 @@ fn document_replace_geometry(
                 upper_or_left: item.t_upper,
                 lower_or_right: item.t_lower,
             });
-            if index >= old.rods.len() {
+            if source.is_none() {
                 rod.rigidity_preset_id = model
                     .rigidity_presets
                     .first()
@@ -2751,7 +3098,9 @@ fn document_replace_geometry(
                     .map(|value| value.id);
                 rod.thermal_preset_id = model.thermal_presets.first().map(|value| value.id);
             }
-            let previous_ei = old_fem.members.get(index).map_or(0.0, |member| member.ei);
+            let previous_ei = source
+                .and_then(|source| old_fem.members.get(source))
+                .map_or(0.0, |member| member.ei);
             if (previous_ei - item.ei).abs() > 1e-12 && generated_ei_preset(old, &rod, previous_ei)
             {
                 rod.rigidity_preset_id = None;
@@ -2759,10 +3108,29 @@ fn document_replace_geometry(
             Ok(rod)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    model.supports = old
+        .supports
+        .iter()
+        .filter_map(|support| {
+            node_index_map
+                .get(support.node)
+                .copied()
+                .flatten()
+                .map(|new_index| {
+                    let mut preserved = support.clone();
+                    preserved.node = new_index;
+                    preserved
+                })
+        })
+        .collect();
     if model.nodes.is_empty() {
         model.target_node = 0;
     } else {
-        model.target_node = model.target_node.min(model.nodes.len() - 1);
+        model.target_node = node_index_map
+            .get(old.target_node)
+            .copied()
+            .flatten()
+            .unwrap_or(old.target_node.min(model.nodes.len() - 1));
     }
     validate_draft(&model)?;
     let mut fem = old_fem.clone();
@@ -2771,9 +3139,8 @@ fn document_replace_geometry(
         .iter()
         .enumerate()
         .map(|(index, node)| {
-            let mut item = old_fem
-                .nodes
-                .get(index)
+            let mut item = node_sources[index]
+                .and_then(|source| old_fem.nodes.get(source))
                 .cloned()
                 .unwrap_or_else(|| FemNode {
                     id: node.id.clone(),
@@ -2799,9 +3166,9 @@ fn document_replace_geometry(
         .map(|(index, rod)| {
             let start = &model.nodes[rod.start_node].id;
             let end = &model.nodes[rod.end_node].id;
-            let mut item = old_fem
-                .members
-                .get(index)
+            let source = rod_sources[index];
+            let mut item = source
+                .and_then(|source| old_fem.members.get(source))
                 .cloned()
                 .unwrap_or_else(|| FemMember {
                     id: rod.id.clone(),
@@ -2813,9 +3180,13 @@ fn document_replace_geometry(
                     qy: 0.0,
                     point_loads: Vec::new(),
                 });
-            if old.rods.get(index).is_some_and(|previous| {
-                previous.start_node == rod.end_node && previous.end_node == rod.start_node
-            }) {
+            if source
+                .and_then(|source| old.rods.get(source))
+                .is_some_and(|previous| {
+                    node_sources[rod.start_node] == Some(previous.end_node)
+                        && node_sources[rod.end_node] == Some(previous.start_node)
+                })
+            {
                 for load in &mut item.point_loads {
                     load.xi = 1.0 - load.xi;
                 }
@@ -3225,15 +3596,6 @@ fn document_recalculate_kinematic_reactions(document: &mut Document) -> Result<(
     let result = input.solve(&document.data.model)?;
     let mut updated = document.data.model.clone();
     updated.supports = result.kinematic_supports(&updated, &input)?;
-    if document.data.calculation_rounding {
-        let decimals = Some(document.data.calculation_decimals);
-        for support in &mut updated.supports {
-            support.unit_x_reaction = round_for_calculation(support.unit_x_reaction, decimals);
-            support.unit_y_reaction = round_for_calculation(support.unit_y_reaction, decimals);
-            support.unit_rotation_reaction =
-                round_for_calculation(support.unit_rotation_reaction, decimals);
-        }
-    }
     updated.validate()?;
     document.data.model = updated;
     changed(document);
@@ -3514,6 +3876,9 @@ mod tests {
             false,
             false,
             true,
+            true,
+            false,
+            false,
         )
         .unwrap();
         let curve = document_force_method_curve(&document, 2, 0, 0);
@@ -3531,8 +3896,56 @@ mod tests {
         let right = document_force_method_ordinate(&document, 2, 0, 0, 0, 0.75, 1).unwrap();
         assert!((left - right).abs() > 1.0);
         let redundants = document_force_method_redundants(&document);
+        let summed_curve = document_force_method_curve(&document, 7, 0, 0);
+        let summed_reactions = document_force_method_reactions(&document, 7, 0);
+        let unit_reactions = (0..redundants.len())
+            .map(|index| document_force_method_reactions(&document, 1, index as u32))
+            .collect::<Vec<_>>();
+        for reaction in summed_reactions {
+            let x = unit_reactions
+                .iter()
+                .map(|case| case[reaction.node_index as usize].x)
+                .sum::<f64>();
+            let y = unit_reactions
+                .iter()
+                .map(|case| case[reaction.node_index as usize].y)
+                .sum::<f64>();
+            let mz = unit_reactions
+                .iter()
+                .map(|case| case[reaction.node_index as usize].mz)
+                .sum::<f64>();
+            assert!((reaction.x - x).abs() < 1e-10);
+            assert!((reaction.y - y).abs() < 1e-10);
+            assert!((reaction.mz - mz).abs() < 1e-10);
+        }
+        assert_eq!(
+            summed_curve.len(),
+            document_force_method_curve(&document, 1, 0, 0).len()
+        );
         for t in [0.0, 0.2, 0.35, 0.6, 0.75, 1.0] {
             for side in [0, 1] {
+                for field in 0..3 {
+                    let expected = (0..redundants.len())
+                        .map(|index| {
+                            document_force_method_ordinate(
+                                &document,
+                                1,
+                                index as u32,
+                                field,
+                                0,
+                                t,
+                                side,
+                            )
+                            .unwrap()
+                        })
+                        .sum::<f64>();
+                    let combined =
+                        document_force_method_ordinate(&document, 7, 0, field, 0, t, side).unwrap();
+                    assert!(
+                        (combined - expected).abs() < 1e-8,
+                        "field={field} t={t} side={side} combined={combined} expected={expected}"
+                    );
+                }
                 let sum = document_force_method_ordinate(
                     &document,
                     4,
@@ -3572,6 +3985,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn thermal_only_force_method_exposes_symbolic_x_and_its_moment_contribution() {
+        let mut document = new_document();
+        for (id, x) in [("A", 0.0), ("B", 2.0), ("C", 4.0)] {
+            document_add_node(&mut document, id, x, 0.0).unwrap();
+        }
+        document_add_rod(&mut document, "AB", 0, 1).unwrap();
+        document_add_rod(&mut document, "BC", 1, 2).unwrap();
+        document_set_fem_node(&mut document, 0, 1, 90.0, 0.0, 0.0, 0.0).unwrap();
+        document_set_fem_node(&mut document, 2, 3, 90.0, 0.0, 0.0, 0.0).unwrap();
+        document_set_temperature(&mut document, 0, true, 10.0, 0.0).unwrap();
+        document_solve_force_method(
+            &mut document,
+            vec![ffi::ForceSupportReleaseDto {
+                node_index: 2,
+                primary_support: 0,
+                normal_deg: 90.0,
+            }],
+            vec![],
+            vec![],
+            vec![],
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            document_force_method_redundant_component(&document, 3, 0),
+            0.0
+        );
+        assert_ne!(
+            document_force_method_redundant_component(&document, 9, 0),
+            0.0
+        );
+        let unit = document_force_method_ordinate(&document, 1, 0, 0, 0, 0.5, 0).unwrap();
+        let contribution = document_force_method_ordinate(&document, 9, 0, 0, 0, 0.5, 0).unwrap();
+        let coefficient = document_force_method_redundant_component(&document, 9, 0);
+        assert!((contribution - coefficient * unit).abs() < 1e-10);
+        let partial = document_force_method_ordinate(&document, 11, 1, 0, 0, 0.5, 0).unwrap();
+        assert!((partial - contribution).abs() < 1e-10);
+        assert!(document_force_method_curve(&document, 9, 0, 0)
+            .iter()
+            .any(|sample| sample.value != 0.0));
+        assert!(!document_force_method_details(&document, 1)
+            .contains("Дополнительно к численной системе"));
+
+        document.data.thermal_expansion = ThermalExpansion::Numeric(1.0e-22);
+        document_solve_force_method(
+            &mut document,
+            vec![ffi::ForceSupportReleaseDto {
+                node_index: 2,
+                primary_support: 0,
+                normal_deg: 90.0,
+            }],
+            vec![],
+            vec![],
+            vec![],
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_ne!(
+            document_force_method_redundant_component(&document, 8, 0),
+            0.0
+        );
+        assert!(document_force_method_curve(&document, 8, 0, 0)
+            .iter()
+            .any(|sample| sample.value != 0.0));
+        for section in [1, 4, 6] {
+            let details = document_force_method_details(&document, section);
+            assert!(!details.contains("e-"), "section {section}: {details}");
+            assert!(!details.contains("e+"), "section {section}: {details}");
+        }
+        assert!(document_force_method_details(&document, 1).contains("Δ1t = 0.00"));
+        document
+            .force_method_result
+            .as_mut()
+            .unwrap()
+            .educational_rounding = false;
+        assert!(document_force_method_details(&document, 1).contains("e-"));
     }
 
     #[test]
@@ -3681,6 +4183,17 @@ mod tests {
             calculate_kinematic_displacement_components_with_rounding(&document.data.model, None)
                 .unwrap();
         assert!((displacement.horizontal.total - 0.03).abs() < 1e-10);
+
+        document_set_rounding(&mut document, true, 2);
+        document_set_support_motion(&mut document, 0, 0, 90.0, 0.00001, 0.0, 0.0, 0.0).unwrap();
+        document_recalculate_kinematic_reactions(&mut document).unwrap();
+        let line = document_results(&document)
+            .unwrap()
+            .into_iter()
+            .find(|line| line.effect == 2 && line.component == 0)
+            .unwrap();
+        assert_eq!(line.value, "0.00001");
+        assert!(line.details.contains("0.00001"));
     }
 
     #[test]
@@ -3939,6 +4452,7 @@ mod tests {
         let mut nodes = document_nodes(&document)
             .into_iter()
             .map(|node| ffi::GeometryNodeDto {
+                source_index: node.index as i32,
                 id: node.id,
                 x: node.x,
                 y: node.y,
@@ -3952,6 +4466,7 @@ mod tests {
         let rods = document_rods(&document)
             .into_iter()
             .map(|rod| ffi::GeometryRodDto {
+                source_index: rod.index as i32,
                 id: rod.id,
                 start: rod.start,
                 end: rod.end,
@@ -4019,5 +4534,71 @@ mod tests {
         assert_eq!(document.data.fem.members[0].point_loads[0].fy, -4.0);
         assert_eq!(document.data.fem.members[0].end_id, "B2");
         assert!(document.data.fem.is_aligned(&document.data.model));
+    }
+
+    #[test]
+    fn geometry_edit_remaps_remaining_rows_after_middle_deletion() {
+        let mut document = new_document();
+        for (id, x) in [("A", 0.0), ("B", 1.0), ("C", 2.0), ("D", 3.0)] {
+            document_add_node(&mut document, id, x, 0.0).unwrap();
+        }
+        for (id, start, end) in [("AB", 0, 1), ("BC", 1, 2), ("CD", 2, 3)] {
+            document_add_rod(&mut document, id, start, end).unwrap();
+        }
+        document.data.fem.members[2].ea = 42.0;
+        document.data.model.target_node = 3;
+        document.data.model.supports.push(SupportMotion {
+            node: 3,
+            direction: SupportDirection::Vertical,
+            normal_deg: 90.0,
+            displacement: 0.01,
+            unit_x_reaction: 0.0,
+            unit_y_reaction: 1.0,
+            unit_rotation_reaction: 0.0,
+        });
+        let mut nodes = document_nodes(&document)
+            .into_iter()
+            .map(|node| ffi::GeometryNodeDto {
+                source_index: node.index as i32,
+                id: node.id,
+                x: node.x,
+                y: node.y,
+                support: node.support,
+                normal_deg: node.normal_deg,
+                fx: node.fx,
+                fy: node.fy,
+                mz: node.mz,
+            })
+            .collect::<Vec<_>>();
+        let mut rods = document_rods(&document)
+            .into_iter()
+            .map(|rod| ffi::GeometryRodDto {
+                source_index: rod.index as i32,
+                id: rod.id,
+                start: rod.start,
+                end: rod.end,
+                h: rod.h,
+                hinge_start: rod.hinge_start,
+                hinge_end: rod.hinge_end,
+                qx: rod.qx,
+                qy: rod.qy,
+                ea: rod.ea,
+                ei: rod.ei,
+                has_temperature: rod.has_temperature,
+                t_upper: rod.t_upper,
+                t_lower: rod.t_lower,
+            })
+            .collect::<Vec<_>>();
+        nodes.remove(1);
+        rods.drain(0..2);
+        rods[0].start = 1;
+        rods[0].end = 2;
+        document_replace_geometry(&mut document, nodes, rods, Vec::new()).unwrap();
+        assert_eq!(document.data.model.rods[0].id, "CD");
+        assert_eq!(document.data.fem.members[0].ea, 42.0);
+        assert_eq!(document.data.model.rods[0].start_node, 1);
+        assert_eq!(document.data.model.rods[0].end_node, 2);
+        assert_eq!(document.data.model.target_node, 2);
+        assert_eq!(document.data.model.supports[0].node, 2);
     }
 }
