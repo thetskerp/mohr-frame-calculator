@@ -1821,7 +1821,7 @@ rust::Vec<mohr::ForceReportDiagramDto> MainWindow::forceReportDiagrams() const {
 void MainWindow::updateTitle() {
   const QString path = qs(mohr::document_path(*document_));
   setWindowTitle((path.isEmpty() ? tr("Новая схема") : QFileInfo(path).fileName()) +
-                 " — Mohr Frame 1.0.4-pre.1");
+                 " — Mohr Frame 1.0.4-pre.2");
 }
 void MainWindow::restoreUiSettings() {
   QSettings s;

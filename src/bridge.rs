@@ -1890,12 +1890,8 @@ fn force_method_display_case(
                 member.qy_local = 0.0;
                 member.point_loads_local.clear();
             }
-            for reaction in &mut zero.reactions {
-                *reaction = [0.0; 3];
-            }
-            for displacement in &mut zero.displacements {
-                *displacement = [0.0; 3];
-            }
+            zero.reactions.fill([0.0; 3]);
+            zero.displacements.fill([0.0; 3]);
             let values = if stage == 10 {
                 &result.stiffness_redundants
             } else {

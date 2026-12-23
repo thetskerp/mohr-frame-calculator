@@ -1097,12 +1097,8 @@ pub fn calculate_with_expansion(
             member.qy_local = 0.0;
             member.point_loads_local.clear();
         }
-        for reaction in &mut zero.reactions {
-            *reaction = [0.0; 3];
-        }
-        for displacement in &mut zero.displacements {
-            *displacement = [0.0; 3];
-        }
+        zero.reactions.fill([0.0; 3]);
+        zero.displacements.fill([0.0; 3]);
         Ok(Some(combine_cases(&zero, &unit_cases, values)?))
     };
     let mut symbolic_case = coefficient_case(&symbolic_redundants)?;
